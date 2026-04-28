@@ -1,0 +1,3226 @@
+﻿================================================================================
+CarlaAir 项目代码合集
+生成时间: 2026-04-28 12:16:13
+来源: S:\CarlaAir\examples\
+文件数量: 9
+总计: 120.9 KB
+================================================================================
+
+
+################################################################################
+# 文件: air_ground_sync.py
+# 大小: 9.9 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+air_ground_sync.py — Car + Drone split-screen: same world, same weather
+=========================================================================
+Proves the "one world" concept: a ground vehicle and an aerial drone
+see the SAME weather, the SAME traffic, the SAME world — side by side.
+
+  Left:  Ground vehicle camera (3rd person chase)
+  Right: Drone camera (aerial pursuit)
+
+Weather cycles automatically so you can see rain/fog/night hit both at once.
+
+Usage:
+    python3 examples/air_ground_sync.py
+
+Controls:
+    N           Next weather
+    ESC         Quit
+"""
+
+import carla
+import airsim
+import pygame
+import numpy as np
+import math
+import time
+import io
+
+W, H = 640, 720       # each panel (tall)
+DISPLAY_W = W * 2     # side by side
+DISPLAY_H = H
+WEATHER_SEC = 8.0
+DRONE_HEIGHT = 15.0
+DRONE_BACK = 12.0
+
+WEATHERS = [
+    ("Clear Day",    carla.WeatherParameters.ClearNoon),
+    ("Heavy Rain",   carla.WeatherParameters.HardRainNoon),
+    ("Sunset",       carla.WeatherParameters(cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("Dense Fog",    carla.WeatherParameters(cloudiness=90, precipitation=0, precipitation_deposits=0,
+        wind_intensity=10, sun_azimuth_angle=0, sun_altitude_angle=45,
+        fog_density=80, fog_distance=10, fog_falloff=1, wetness=0)),
+    ("Night",        carla.WeatherParameters(cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+]
+
+
+def calibrate_offset(world, air_client):
+    for a in world.get_actors():
+        if "drone" in a.type_id.lower():
+            cl = a.get_location()
+            ap = air_client.getMultirotorState().kinematics_estimated.position
+            return ap.x_val - cl.x, ap.y_val - cl.y, ap.z_val - (-cl.z)
+    return 0, 0, 0
+
+
+def main():
+    actors = []
+    sensors = []
+    air_client = None
+
+    try:
+        print("\n  Connecting to CarlaAir...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(15.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+
+        # Cleanup
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for v in world.get_actors().filter("vehicle.*"):
+            try: v.destroy()
+            except: pass
+
+        air_client = airsim.MultirotorClient(port=41451)
+        air_client.confirmConnection()
+        air_client.enableApiControl(True)
+        air_client.armDisarm(True)
+
+        ox, oy, oz = calibrate_offset(world, air_client)
+
+        # Synchronous mode — smooth deterministic physics
+        original_settings = world.get_settings()
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = 1.0 / 30.0  # 30 Hz physics
+        world.apply_settings(settings)
+
+        # Spawn vehicle
+        vbp = bp_lib.find("vehicle.tesla.model3")
+        vehicle = None
+        for sp in world.get_map().get_spawn_points():
+            try: vehicle = world.spawn_actor(vbp, sp); break
+            except: continue
+        if not vehicle: raise RuntimeError("Cannot spawn")
+        actors.append(vehicle)
+
+        # Ground camera (left panel)
+        images = {"ground": None, "drone": None}
+
+        cam_bp = bp_lib.find("sensor.camera.rgb")
+        cam_bp.set_attribute("image_size_x", str(W))
+        cam_bp.set_attribute("image_size_y", str(H))
+        cam_bp.set_attribute("fov", "100")
+        ground_cam = world.spawn_actor(cam_bp,
+            carla.Transform(carla.Location(x=-6, z=3.5), carla.Rotation(pitch=-12)),
+            attach_to=vehicle)
+        ground_cam.listen(lambda i: images.__setitem__("ground",
+            np.frombuffer(i.raw_data, np.uint8).reshape((i.height, i.width, 4))[:,:,:3][:,:,::-1]))
+        actors.append(ground_cam)
+        sensors.append(ground_cam)
+
+        # Aerial camera (right panel) — attached to vehicle at high offset for smooth following
+        aerial_tf = carla.Transform(
+            carla.Location(x=-DRONE_BACK, z=DRONE_HEIGHT),
+            carla.Rotation(pitch=-30)
+        )
+        drone_cam = world.spawn_actor(cam_bp, aerial_tf, attach_to=vehicle)
+        drone_cam.listen(lambda i: images.__setitem__("drone",
+            np.frombuffer(i.raw_data, np.uint8).reshape((i.height, i.width, 4))[:,:,:3][:,:,::-1]))
+        actors.append(drone_cam)
+        sensors.append(drone_cam)
+
+        # Takeoff drone
+        air_client.takeoffAsync()
+        time.sleep(2)
+        vl = vehicle.get_location()
+        nx = vl.x + ox; ny = vl.y + oy; nz = -(vl.z + DRONE_HEIGHT) + oz
+        air_client.simSetVehiclePose(airsim.Pose(
+            airsim.Vector3r(nx, ny, nz),
+            airsim.to_quaternion(0, 0, math.radians(sp.rotation.yaw))), True)
+        time.sleep(1)
+
+        # Start driving
+        tm = client.get_trafficmanager(8000)
+        tm.set_synchronous_mode(True)  # TM must match world sync mode
+        tm.set_global_distance_to_leading_vehicle(2.5)
+        tm.global_percentage_speed_difference(-100.0)
+        tm.set_hybrid_physics_mode(True)
+        tm.set_hybrid_physics_radius(50.0)
+        vehicle.set_autopilot(True, 8000)
+        tm.auto_lane_change(vehicle, False)
+        tm.ignore_lights_percentage(vehicle, 100)
+        tm.distance_to_leading_vehicle(vehicle, 5.0)
+        print("  Ground vehicle + Drone — split screen ready!\n")
+
+        pygame.init()
+        display = pygame.display.set_mode((DISPLAY_W, DISPLAY_H))
+        pygame.display.set_caption("CarlaAir — Air vs Ground | N=Weather  ESC=Quit")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 18, bold=True)
+        font_lg = pygame.font.SysFont("monospace", 22, bold=True)
+
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+        last_weather = time.time()
+        running = True
+        frame_count = 0
+
+        while running:
+            clock.tick(30)
+            frame_count += 1
+
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT: running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE: running = False
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+                        last_weather = time.time()
+
+            if time.time() - last_weather > WEATHER_SEC:
+                weather_idx = (weather_idx + 1) % len(WEATHERS)
+                world.set_weather(WEATHERS[weather_idx][1])
+                last_weather = time.time()
+
+            # Drone follow (every 5 frames)
+            if frame_count % 5 == 0:
+                try:
+                    vt = vehicle.get_transform()
+                    yaw = vt.rotation.yaw
+                    yr = math.radians(yaw)
+                    cx = vt.location.x - DRONE_BACK * math.cos(yr)
+                    cy = vt.location.y - DRONE_BACK * math.sin(yr)
+                    cz = vt.location.z + DRONE_HEIGHT
+                    nx = cx + ox; ny = cy + oy; nz = -cz + oz
+                    air_client.moveToPositionAsync(nx, ny, nz, 15,
+                        drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                        yaw_mode=airsim.YawMode(False, yaw))
+                except Exception:
+                    pass
+
+            # Render
+            display.fill((15, 15, 20))
+            for panel, px, label in [
+                ("ground", 0, "Ground — Vehicle Chase"),
+                ("drone", W, "Air — Drone Pursuit"),
+            ]:
+                img = images.get(panel)
+                if img is not None:
+                    try:
+                        surf = pygame.surfarray.make_surface(img.swapaxes(0, 1))
+                        if surf.get_width() != W or surf.get_height() != H:
+                            surf = pygame.transform.scale(surf, (W, H))
+                        display.blit(surf, (px, 0))
+                    except: pass
+                lbl = font_lg.render(label, True, (255, 255, 255))
+                bg = pygame.Surface((lbl.get_width()+14, lbl.get_height()+6))
+                bg.set_alpha(180); bg.fill((0, 0, 0))
+                display.blit(bg, (px+8, 8))
+                display.blit(lbl, (px+15, 11))
+
+            # Center divider
+            pygame.draw.line(display, (100, 100, 100), (W, 0), (W, H), 2)
+
+            # HUD
+            vel = vehicle.get_velocity()
+            spd = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
+            hud = f"{WEATHERS[weather_idx][0]}  |  {spd:.0f} km/h  |  Same world. Same weather.  |  N=Next  ESC=Quit"
+            hs = font.render(hud, True, (0, 230, 180))
+            hbg = pygame.Surface((DISPLAY_W, 26)); hbg.set_alpha(180); hbg.fill((0, 0, 0))
+            display.blit(hbg, (0, H - 26))
+            display.blit(hs, (8, H - 24))
+
+            pygame.display.flip()
+            world.tick()  # advance simulation one step (sync mode)
+
+    except KeyboardInterrupt: pass
+    except Exception as e:
+        print(f"  Error: {e}")
+        import traceback; traceback.print_exc()
+    finally:
+        for s in sensors:
+            try: s.stop()
+            except: pass
+        for a in actors:
+            try: a.destroy()
+            except: pass
+        try: world.apply_settings(original_settings)
+        except: pass
+        if air_client:
+            try: air_client.armDisarm(False); air_client.enableApiControl(False)
+            except: pass
+        try: pygame.quit()
+        except: pass
+        print("  Done.\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: auto_traffic.py
+# 大小: 9.6 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+auto_traffic.py — CarlaAir 自动交通生成器 (v0.1.7)
+启动后在异步模式下生成车辆和行人，保持后台运行。
+定时健康检查：冻结的行人自动重启，车辆自动恢复。
+Ctrl+C 或 SIGTERM 时自动清理所有生成的 actor。
+
+Usage:
+    python3 auto_traffic.py [--vehicles 30] [--walkers 50] [--port 2000]
+"""
+
+import carla
+import random
+import time
+import signal
+import sys
+import argparse
+import logging
+
+logging.basicConfig(format='[Traffic] %(message)s', level=logging.INFO)
+log = logging.info
+
+# ── Globals for cleanup ──
+vehicles_list = []
+walkers_list = []   # [{id, con}, ...]
+all_walker_ids = []
+client = None
+world = None
+running = True
+
+
+def signal_handler(sig, frame):
+    global running
+    log("Received shutdown signal, cleaning up...")
+    running = False
+
+
+def spawn_vehicles(world, client, count=30, tm_port=8000):
+    """Spawn vehicles with autopilot via Traffic Manager (async mode)."""
+    bp_lib = world.get_blueprint_library()
+    vehicle_bps = bp_lib.filter('vehicle.*')
+    car_bps = [bp for bp in vehicle_bps if int(bp.get_attribute('number_of_wheels')) == 4]
+    if not car_bps:
+        car_bps = list(vehicle_bps)
+
+    spawn_points = world.get_map().get_spawn_points()
+    random.shuffle(spawn_points)
+
+    tm = client.get_trafficmanager(tm_port)
+    tm.set_global_distance_to_leading_vehicle(2.5)
+    tm.global_percentage_speed_difference(10.0)
+
+    batch = []
+    for sp in spawn_points[:count]:
+        bp = random.choice(car_bps)
+        if bp.has_attribute('color'):
+            bp.set_attribute('color', random.choice(bp.get_attribute('color').recommended_values))
+        bp.set_attribute('role_name', 'autopilot')
+        batch.append(
+            carla.command.SpawnActor(bp, sp)
+            .then(carla.command.SetAutopilot(carla.command.FutureActor, True, tm.get_port()))
+        )
+
+    results = client.apply_batch_sync(batch, False)
+    spawned = 0
+    for r in results:
+        if not r.error:
+            vehicles_list.append(r.actor_id)
+            spawned += 1
+
+    log(f"Vehicles: {spawned}/{count} spawned")
+    return spawned
+
+
+def spawn_walkers(world, client, count=50):
+    """Spawn pedestrians with AI controllers (async mode)."""
+    bp_lib = world.get_blueprint_library()
+    walker_bps = bp_lib.filter('walker.pedestrian.*')
+    controller_bp = bp_lib.find('controller.ai.walker')
+
+    spawn_points = []
+    for _ in range(count * 3):
+        loc = world.get_random_location_from_navigation()
+        if loc:
+            spawn_points.append(carla.Transform(loc))
+        if len(spawn_points) >= count:
+            break
+
+    batch = []
+    speeds = []
+    for sp in spawn_points[:count]:
+        bp = random.choice(walker_bps)
+        if bp.has_attribute('is_invincible'):
+            bp.set_attribute('is_invincible', 'false')
+        if bp.has_attribute('speed'):
+            if random.random() < 0.15:
+                speeds.append(float(bp.get_attribute('speed').recommended_values[2]))
+            else:
+                speeds.append(float(bp.get_attribute('speed').recommended_values[1]))
+        else:
+            speeds.append(1.4)
+        batch.append(carla.command.SpawnActor(bp, sp))
+
+    results = client.apply_batch_sync(batch, False)
+    valid_speeds = []
+    for i, r in enumerate(results):
+        if not r.error:
+            walkers_list.append({"id": r.actor_id})
+            valid_speeds.append(speeds[i])
+
+    batch_ctrl = []
+    for w in walkers_list:
+        batch_ctrl.append(
+            carla.command.SpawnActor(controller_bp, carla.Transform(), w["id"])
+        )
+    ctrl_results = client.apply_batch_sync(batch_ctrl, False)
+    for i, r in enumerate(ctrl_results):
+        walkers_list[i]["con"] = r.actor_id if not r.error else None
+
+    for w in walkers_list:
+        if w.get("con"):
+            all_walker_ids.append(w["con"])
+        all_walker_ids.append(w["id"])
+
+    world.wait_for_tick()
+
+    world.set_pedestrians_cross_factor(0.05)
+    all_actors = world.get_actors(all_walker_ids)
+    for i in range(0, len(all_walker_ids), 2):
+        try:
+            all_actors[i].start()
+            all_actors[i].go_to_location(world.get_random_location_from_navigation())
+            all_actors[i].set_max_speed(valid_speeds[i // 2] if i // 2 < len(valid_speeds) else 1.4)
+        except Exception:
+            pass
+
+    log(f"Walkers: {len(walkers_list)}/{count} spawned with AI controllers")
+    return len(walkers_list)
+
+
+def health_check_walkers(world):
+    """Reassign destinations to all walkers. Fixes frozen walkers."""
+    if not all_walker_ids:
+        return
+    try:
+        actors = world.get_actors(all_walker_ids)
+        reassigned = 0
+        for i in range(0, len(all_walker_ids), 2):
+            try:
+                ctrl = actors[i]
+                loc = world.get_random_location_from_navigation()
+                if loc and ctrl.is_alive:
+                    ctrl.go_to_location(loc)
+                    reassigned += 1
+            except Exception:
+                pass
+        return reassigned
+    except Exception:
+        return 0
+
+
+def health_check_vehicles(world, client, tm_port=8000):
+    """Re-enable autopilot on any vehicle that lost it."""
+    if not vehicles_list:
+        return
+    try:
+        actors = world.get_actors(vehicles_list)
+        restarted = 0
+        for a in actors:
+            try:
+                vel = a.get_velocity()
+                speed = (vel.x**2 + vel.y**2 + vel.z**2) ** 0.5
+                # If vehicle is nearly stopped and not at a traffic light, re-enable autopilot
+                if speed < 0.01:
+                    a.set_autopilot(True, tm_port)
+                    restarted += 1
+            except Exception:
+                pass
+        return restarted
+    except Exception:
+        return 0
+
+
+def cleanup():
+    """Destroy all spawned actors."""
+    global client, vehicles_list, walkers_list, all_walker_ids
+
+    if not client:
+        return
+
+    try:
+        if all_walker_ids:
+            all_actors = world.get_actors(all_walker_ids)
+            for i in range(0, len(all_walker_ids), 2):
+                try:
+                    all_actors[i].stop()
+                except Exception:
+                    pass
+
+        if vehicles_list:
+            client.apply_batch([carla.command.DestroyActor(x) for x in vehicles_list])
+            log(f"Destroyed {len(vehicles_list)} vehicles")
+
+        if all_walker_ids:
+            client.apply_batch([carla.command.DestroyActor(x) for x in all_walker_ids])
+            log(f"Destroyed {len(walkers_list)} walkers")
+    except Exception as e:
+        log(f"Cleanup warning: {e}")
+
+
+def main():
+    global client, world, running
+
+    parser = argparse.ArgumentParser(description='CarlaAir Auto Traffic Generator')
+    parser.add_argument('--vehicles', '-n', type=int, default=10)
+    parser.add_argument('--walkers', '-w', type=int, default=10)
+    parser.add_argument('--port', '-p', type=int, default=2000)
+    parser.add_argument('--tm-port', type=int, default=8000)
+    args = parser.parse_args()
+
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+
+    # Retry connection (CarlaAir may still be starting)
+    for attempt in range(10):
+        try:
+            log(f"Connecting to CARLA (port {args.port})...")
+            client = carla.Client('localhost', args.port)
+            client.set_timeout(20.0)
+            world = client.get_world()
+            break
+        except Exception as e:
+            if attempt < 9:
+                log(f"  Waiting for CARLA... ({e})")
+                time.sleep(5)
+            else:
+                log(f"Failed to connect after 10 attempts.")
+                sys.exit(1)
+
+    map_name = world.get_map().name.split('/')[-1]
+    log(f"Connected: {map_name}")
+
+    # Ensure async mode
+    settings = world.get_settings()
+    if settings.synchronous_mode:
+        log("WARNING: World is in sync mode, switching to async for traffic")
+        settings.synchronous_mode = False
+        settings.fixed_delta_seconds = 0.0
+        world.apply_settings(settings)
+
+    # Spawn traffic
+    nv = spawn_vehicles(world, client, count=args.vehicles, tm_port=args.tm_port)
+    nw = spawn_walkers(world, client, count=args.walkers)
+    log(f"Traffic ready: {nv} vehicles + {nw} walkers on {map_name}")
+    log("Running in background. Health checks every 10s.")
+
+    # Keep alive with periodic health checks
+    last_health = time.time()
+    HEALTH_INTERVAL = 10.0  # seconds
+
+    while running:
+        try:
+            time.sleep(0.5)
+
+            now = time.time()
+            if now - last_health >= HEALTH_INTERVAL:
+                last_health = now
+                rw = health_check_walkers(world)
+                rv = health_check_vehicles(world, client, args.tm_port)
+                # Only log if something was fixed
+                if rv and rv > 5:
+                    log(f"Health: restarted {rv} stalled vehicles")
+
+        except RuntimeError:
+            log("Connection interrupted, waiting to reconnect...")
+            time.sleep(5)
+            try:
+                world = client.get_world()
+                log(f"Reconnected: {world.get_map().name}")
+            except Exception:
+                pass
+        except Exception as e:
+            if running:
+                log(f"Error: {e}")
+                time.sleep(2)
+
+    cleanup()
+    log("Traffic generator stopped.")
+
+
+if __name__ == '__main__':
+    main()
+
+
+
+################################################################################
+# 文件: drive_vehicle.py
+# 大小: 5.5 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+drive_vehicle.py — Drive a car through CarlaAir
+================================================
+Simple keyboard driving with 3rd-person chase camera.
+
+Controls:
+    W / S       Throttle / Brake
+    A / D       Steer left / right
+    Space       Handbrake
+    R           Toggle reverse
+    N           Next weather
+    ESC         Quit
+
+Usage:
+    conda activate carlaAir
+    python3 examples/drive_vehicle.py
+"""
+
+import carla
+import pygame
+import numpy as np
+import time, math
+
+W, H = 1280, 720
+
+WEATHERS = [
+    ("Clear Day",    carla.WeatherParameters.ClearNoon),
+    ("Sunset",       carla.WeatherParameters(
+        cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("Rain",         carla.WeatherParameters.SoftRainNoon),
+    ("Night",        carla.WeatherParameters(
+        cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+]
+
+
+def main():
+    actors = []
+    try:
+        print("\n  Connecting to CarlaAir...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(10.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+
+        # Cleanup previous
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for v in world.get_actors().filter("vehicle.*"):
+            try: v.destroy()
+            except: pass
+
+        # Spawn vehicle
+        vehicle_bp = bp_lib.find("vehicle.tesla.model3")
+        sp = world.get_map().get_spawn_points()
+        vehicle = None
+        for candidate in sp:
+            try:
+                vehicle = world.spawn_actor(vehicle_bp, candidate)
+                break
+            except RuntimeError:
+                continue
+        if not vehicle:
+            raise RuntimeError("Cannot spawn vehicle")
+        actors.append(vehicle)
+        print(f"  Vehicle: Tesla Model 3")
+
+        # Chase camera
+        cam_bp = bp_lib.find("sensor.camera.rgb")
+        cam_bp.set_attribute("image_size_x", str(W))
+        cam_bp.set_attribute("image_size_y", str(H))
+        cam_bp.set_attribute("fov", "100")
+        cam_tf = carla.Transform(carla.Location(x=-6.0, z=3.0), carla.Rotation(pitch=-12))
+        camera = world.spawn_actor(cam_bp, cam_tf, attach_to=vehicle)
+        actors.append(camera)
+
+        latest_image = [None]
+        def on_image(img):
+            arr = np.frombuffer(img.raw_data, dtype=np.uint8)
+            latest_image[0] = arr.reshape((img.height, img.width, 4))[:, :, :3][:, :, ::-1]
+        camera.listen(on_image)
+
+        # Pygame
+        pygame.init()
+        display = pygame.display.set_mode((W, H))
+        pygame.display.set_caption("CarlaAir — Drive | WASD=Drive  N=Weather  ESC=Quit")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 18, bold=True)
+
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+        reverse = False
+        running = True
+
+        print("  WASD=Drive  Space=Brake  R=Reverse  N=Weather  ESC=Quit\n")
+
+        while running:
+            clock.tick(60)
+
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE:
+                        running = False
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+                    elif ev.key == pygame.K_r:
+                        reverse = not reverse
+
+            keys = pygame.key.get_pressed()
+            ctrl = carla.VehicleControl()
+            ctrl.throttle = 0.8 if keys[pygame.K_w] else 0.0
+            ctrl.brake = 1.0 if keys[pygame.K_s] else 0.0
+            steer = 0.0
+            if keys[pygame.K_a]: steer = -0.5
+            elif keys[pygame.K_d]: steer = 0.5
+            ctrl.steer = steer
+            ctrl.hand_brake = keys[pygame.K_SPACE]
+            ctrl.reverse = reverse
+            vehicle.apply_control(ctrl)
+
+            # Render
+            if latest_image[0] is not None:
+                surf = pygame.surfarray.make_surface(latest_image[0].swapaxes(0, 1))
+                display.blit(surf, (0, 0))
+
+            vel = vehicle.get_velocity()
+            spd = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
+            rev_str = " [R]" if reverse else ""
+            hud = f"{WEATHERS[weather_idx][0]}  |  {spd:.0f} km/h{rev_str}  |  WASD=Drive  N=Weather  ESC=Quit"
+            hs = font.render(hud, True, (0, 230, 180))
+            hbg = pygame.Surface((W, 26)); hbg.set_alpha(180); hbg.fill((0, 0, 0))
+            display.blit(hbg, (0, H - 26))
+            display.blit(hs, (8, H - 24))
+
+            pygame.display.flip()
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for a in actors:
+            try:
+                if hasattr(a, 'stop'): a.stop()
+            except: pass
+            try: a.destroy()
+            except: pass
+        try: pygame.quit()
+        except: pass
+        print("  Done.\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: inspection_mission.py
+# 大小: 16.5 KB | 修改时间: 2026-04-26 17:54:00
+################################################################################
+
+#!/usr/bin/env python3
+"""
+inspection_mission.py — 城市道路巡检/配送任务：自动驾驶车 + 无人机协同
+==========================================================================
+场景描述：
+  - 一辆自动驾驶车在城市道路上执行巡检/配送任务（自动驾驶）
+  - 一架无人机在车辆上方协同跟踪与监视
+  - 5 分屏显示：
+      左上: 车辆前视 RGB（任务视角）
+      右上: 无人机俯视（监视视角）
+      左下: 语义分割（道路/障碍物识别）
+      右下: 深度图（距离感知）
+      底部: 任务状态 HUD
+
+任务模式（按 M 切换）：
+  PATROL  — 巡逻模式，无人机保持车辆正上方俯视
+  SCOUT   — 侦察模式，无人机超前飞行探路
+  FOLLOW  — 跟随模式，无人机斜后方跟随
+
+用法：
+    conda activate carlaAir
+    python examples/inspection_mission.py
+
+按键：
+    M       切换任务模式 (PATROL / SCOUT / FOLLOW)
+    N       切换天气
+    ESC     退出
+"""
+
+import carla
+import airsim
+import pygame
+import numpy as np
+import math
+import time
+
+# ─── 显示参数 ─────────────────────────────────────────────
+PANEL_W, PANEL_H = 640, 360
+DISPLAY_W = PANEL_W * 2
+DISPLAY_H = PANEL_H * 2 + 40   # 额外 40px 给底部任务状态栏
+FPS = 30
+
+# ─── 无人机飞行参数 ────────────────────────────────────────
+DRONE_SPEED = 18.0          # m/s 最大飞行速度
+
+MODES = {
+    "PATROL": {
+        "label": "🔵 PATROL  巡逻监视",
+        "height": 20.0,     # 正上方高度
+        "back":   0.0,      # 不偏后
+        "forward": 0.0,     # 不超前
+        "pitch_hint": -90,  # 俯视
+        "color": (0, 180, 255),
+    },
+    "SCOUT": {
+        "label": "🟡 SCOUT   超前侦察",
+        "height": 15.0,
+        "back":   -30.0,    # 负值 = 超前
+        "forward": 0.0,
+        "pitch_hint": -30,
+        "color": (255, 200, 0),
+    },
+    "FOLLOW": {
+        "label": "🟢 FOLLOW  斜后跟随",
+        "height": 12.0,
+        "back":   15.0,     # 正值 = 偏后
+        "forward": 0.0,
+        "pitch_hint": -25,
+        "color": (0, 220, 100),
+    },
+}
+MODE_ORDER = ["PATROL", "SCOUT", "FOLLOW"]
+
+WEATHERS = [
+    ("晴天正午",   carla.WeatherParameters.ClearNoon),
+    ("多云",       carla.WeatherParameters.CloudyNoon),
+    ("小雨",       carla.WeatherParameters.SoftRainNoon),
+    ("暴雨",       carla.WeatherParameters.HardRainNoon),
+    ("日落",       carla.WeatherParameters(
+        cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("夜间",       carla.WeatherParameters(
+        cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+]
+
+
+# ─── 工具函数 ──────────────────────────────────────────────
+
+def depth_to_rgb(img):
+    arr = np.frombuffer(img.raw_data, dtype=np.uint8).reshape((img.height, img.width, 4))
+    r = arr[:, :, 2].astype(np.float32)
+    g = arr[:, :, 1].astype(np.float32)
+    b = arr[:, :, 0].astype(np.float32)
+    depth = (r + g * 256.0 + b * 65536.0) / 16777215.0 * 1000.0
+    d = np.clip(depth / 60.0, 0, 1)
+    cr = np.clip(1.5 - np.abs(d * 4 - 3), 0, 1)
+    cg = np.clip(1.5 - np.abs(d * 4 - 2), 0, 1)
+    cb = np.clip(1.5 - np.abs(d * 4 - 1), 0, 1)
+    return (np.stack([cr, cg, cb], axis=-1) * 255).astype(np.uint8)
+
+
+def semantic_to_rgb(img):
+    arr = np.frombuffer(img.raw_data, dtype=np.uint8).reshape((img.height, img.width, 4))
+    P = np.zeros((256, 3), dtype=np.uint8)
+    P[0]  = [0,   0,   0  ]   # 未知
+    P[1]  = [128, 64,  128]   # 道路
+    P[2]  = [244, 35,  232]   # 人行道
+    P[3]  = [70,  70,  70 ]   # 建筑
+    P[4]  = [102, 102, 156]   # 墙
+    P[5]  = [190, 153, 153]   # 围栏
+    P[6]  = [153, 153, 153]   # 杆
+    P[7]  = [250, 170, 30 ]   # 交通灯
+    P[8]  = [220, 220, 0  ]   # 交通标志
+    P[9]  = [107, 142, 35 ]   # 植被
+    P[10] = [152, 251, 152]   # 地面
+    P[11] = [70,  130, 180]   # 天空
+    P[12] = [220, 20,  60 ]   # 行人
+    P[14] = [0,   0,   142]   # 车辆
+    P[15] = [0,   0,   70 ]   # 卡车
+    P[20] = [119, 11,  32 ]   # 摩托车
+    return P[arr[:, :, 2]]
+
+
+def raw_to_rgb(img):
+    arr = np.frombuffer(img.raw_data, np.uint8).reshape((img.height, img.width, 4))
+    return arr[:, :, :3][:, :, ::-1]
+
+
+def calibrate_offset(world, air_client):
+    for a in world.get_actors():
+        if "drone" in a.type_id.lower():
+            cl = a.get_location()
+            ap = air_client.getMultirotorState().kinematics_estimated.position
+            return ap.x_val - cl.x, ap.y_val - cl.y, ap.z_val - (-cl.z)
+    return 0.0, 0.0, 0.0
+
+
+def carla_to_ned(cx, cy, cz, ox, oy, oz):
+    return cx + ox, cy + oy, -cz + oz
+
+
+def blit_panel(display, img, px, py, w, h, label, label_color, font):
+    """把 numpy 图像渲染到指定面板位置，并叠加标签。"""
+    if img is not None:
+        try:
+            surf = pygame.surfarray.make_surface(img.swapaxes(0, 1))
+            if surf.get_width() != w or surf.get_height() != h:
+                surf = pygame.transform.scale(surf, (w, h))
+            display.blit(surf, (px, py))
+        except Exception:
+            pass
+    # 标签背景
+    lbl = font.render(label, True, (255, 255, 255))
+    bg = pygame.Surface((lbl.get_width() + 14, lbl.get_height() + 6))
+    bg.set_alpha(190)
+    bg.fill((0, 0, 0))
+    display.blit(bg, (px + 6, py + 6))
+    display.blit(lbl, (px + 13, py + 9))
+    # 彩色边框
+    pygame.draw.rect(display, label_color, (px, py, w, h), 2)
+
+
+# ─── 主程序 ───────────────────────────────────────────────
+
+def main():
+    actors = []
+    sensors = []
+    air_client = None
+    pygame_started = False
+    original_settings = None
+
+    try:
+        print("\n  [CarlaAir] 连接中...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(15.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+        map_name = world.get_map().name.split("/")[-1]
+        print(f"  地图: {map_name}")
+
+        # 清理上次残留
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for v in world.get_actors().filter("vehicle.*"):
+            try: v.destroy()
+            except: pass
+        time.sleep(0.5)
+
+        # 连接 AirSim
+        air_client = airsim.MultirotorClient(port=41451)
+        air_client.confirmConnection()
+        air_client.enableApiControl(True)
+        air_client.armDisarm(True)
+        ox, oy, oz = calibrate_offset(world, air_client)
+        print("  AirSim 连接成功")
+
+        # 同步模式
+        original_settings = world.get_settings()
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = 1.0 / FPS
+        world.apply_settings(settings)
+
+        # ── 生成任务车辆（Tesla Model 3）──
+        vbp = bp_lib.find("vehicle.tesla.model3")
+        vehicle = None
+        sp = None
+        for candidate in world.get_map().get_spawn_points():
+            try:
+                vehicle = world.spawn_actor(vbp, candidate)
+                sp = candidate
+                break
+            except RuntimeError:
+                continue
+        if vehicle is None:
+            raise RuntimeError("无法生成车辆，请重启 CarlaAir")
+        actors.append(vehicle)
+        vl = vehicle.get_location()
+        print(f"  任务车辆已生成: ({vl.x:.0f}, {vl.y:.0f})")
+
+        # ── 传感器 ──
+        images = {}
+
+        def make_cam(sensor_type, tf, key, process_fn=None):
+            bp = bp_lib.find(sensor_type)
+            bp.set_attribute("image_size_x", str(PANEL_W))
+            bp.set_attribute("image_size_y", str(PANEL_H))
+            bp.set_attribute("fov", "90")
+            cam = world.spawn_actor(bp, tf, attach_to=vehicle)
+            if process_fn:
+                cam.listen(lambda i, fn=process_fn, k=key: images.__setitem__(k, fn(i)))
+            else:
+                cam.listen(lambda i, k=key: images.__setitem__(k, raw_to_rgb(i)))
+            actors.append(cam)
+            sensors.append(cam)
+
+        # 车辆前视摄像头（任务视角）
+        front_tf = carla.Transform(carla.Location(x=2.0, z=1.8), carla.Rotation(pitch=-5))
+        make_cam("sensor.camera.rgb", front_tf, "front")
+
+        # 语义分割（道路识别）
+        make_cam("sensor.camera.semantic_segmentation", front_tf, "semantic", semantic_to_rgb)
+
+        # 深度图（障碍物距离）
+        make_cam("sensor.camera.depth", front_tf, "depth", depth_to_rgb)
+
+        # 无人机俯视摄像头（挂在车辆高处，模拟无人机视角）
+        drone_cam_tf = carla.Transform(
+            carla.Location(x=0, z=20),
+            carla.Rotation(pitch=-90)
+        )
+        make_cam("sensor.camera.rgb", drone_cam_tf, "drone_view")
+
+        print("  传感器已挂载: 前视RGB + 语义分割 + 深度图 + 无人机俯视")
+
+        # ── 无人机起飞 ──
+        print("\n  无人机起飞中...")
+        air_client.takeoffAsync()
+        time.sleep(2.0)
+        nx, ny, nz = carla_to_ned(vl.x, vl.y, vl.z + 20.0, ox, oy, oz)
+        air_client.simSetVehiclePose(
+            airsim.Pose(airsim.Vector3r(nx, ny, nz),
+                        airsim.to_quaternion(0, 0, math.radians(sp.rotation.yaw))),
+            True
+        )
+        time.sleep(1.0)
+        print("  无人机就位，开始协同任务！")
+
+        # ── 自动驾驶 ──
+        tm = client.get_trafficmanager(8000)
+        tm.set_synchronous_mode(True)
+        tm.set_global_distance_to_leading_vehicle(3.0)
+        tm.global_percentage_speed_difference(-50.0)   # 约 45-60 km/h 巡检速度
+        tm.set_hybrid_physics_mode(True)
+        tm.set_hybrid_physics_radius(50.0)
+        vehicle.set_autopilot(True, 8000)
+        tm.ignore_lights_percentage(vehicle, 80)
+        tm.auto_lane_change(vehicle, False)
+        tm.distance_to_leading_vehicle(vehicle, 4.0)
+
+        # ── Pygame 初始化 ──
+        pygame.init()
+        pygame_started = True
+        display = pygame.display.set_mode((DISPLAY_W, DISPLAY_H))
+        pygame.display.set_caption(f"CarlaAir 巡检任务 | {map_name} | M=模式  N=天气  ESC=退出")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 16, bold=True)
+        font_hud = pygame.font.SysFont("monospace", 18, bold=True)
+        font_big = pygame.font.SysFont("monospace", 20, bold=True)
+
+        # ── 状态变量 ──
+        mode_idx = 0
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+        frame = 0
+        mission_start = time.time()
+        dist_total = 0.0
+        last_pos = vehicle.get_location()
+
+        print("\n  ═══════════════════════════════════════")
+        print("  任务开始！按 M 切换模式，N 切换天气，ESC 退出")
+        print("  ═══════════════════════════════════════\n")
+
+        running = True
+        while running:
+            clock.tick(FPS)
+            frame += 1
+
+            # ── 事件处理 ──
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE:
+                        running = False
+                    elif ev.key == pygame.K_m:
+                        mode_idx = (mode_idx + 1) % len(MODE_ORDER)
+                        mode_name = MODE_ORDER[mode_idx]
+                        print(f"  [模式切换] → {MODES[mode_name]['label']}")
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+                        print(f"  [天气切换] → {WEATHERS[weather_idx][0]}")
+
+            # ── 统计行驶距离 ──
+            cur_pos = vehicle.get_location()
+            dist_total += cur_pos.distance(last_pos)
+            last_pos = cur_pos
+
+            # ── 无人机协同飞行（每 4 帧更新一次目标）──
+            if frame % 4 == 0:
+                try:
+                    mode = MODES[MODE_ORDER[mode_idx]]
+                    vt = vehicle.get_transform()
+                    yaw = vt.rotation.yaw
+                    yr = math.radians(yaw)
+
+                    # 根据模式计算无人机目标位置
+                    back = mode["back"]
+                    cx = vt.location.x - back * math.cos(yr)
+                    cy = vt.location.y - back * math.sin(yr)
+                    cz = vt.location.z + mode["height"]
+
+                    nx, ny, nz = carla_to_ned(cx, cy, cz, ox, oy, oz)
+                    air_client.moveToPositionAsync(
+                        nx, ny, nz,
+                        velocity=DRONE_SPEED,
+                        drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                        yaw_mode=airsim.YawMode(False, yaw),
+                    )
+                except Exception:
+                    pass
+
+            # ── 渲染 ──
+            display.fill((10, 12, 18))
+
+            mode_name = MODE_ORDER[mode_idx]
+            mode_info = MODES[mode_name]
+            mc = mode_info["color"]
+
+            # 四个面板
+            blit_panel(display, images.get("front"),
+                       0, 0, PANEL_W, PANEL_H,
+                       "▶ 车辆前视 | 任务视角", (100, 200, 255), font)
+
+            blit_panel(display, images.get("drone_view"),
+                       PANEL_W, 0, PANEL_W, PANEL_H,
+                       f"🚁 无人机俯视 | {mode_info['label']}", mc, font)
+
+            blit_panel(display, images.get("semantic"),
+                       0, PANEL_H, PANEL_W, PANEL_H,
+                       "🗺 语义分割 | 道路/障碍识别", (180, 100, 255), font)
+
+            blit_panel(display, images.get("depth"),
+                       PANEL_W, PANEL_H, PANEL_W, PANEL_H,
+                       "📏 深度图 | 距离感知", (255, 160, 50), font)
+
+            # 中间分割线
+            pygame.draw.line(display, (60, 60, 70), (PANEL_W, 0), (PANEL_W, PANEL_H * 2), 2)
+            pygame.draw.line(display, (60, 60, 70), (0, PANEL_H), (DISPLAY_W, PANEL_H), 2)
+
+            # ── 底部任务状态栏 ──
+            vel = vehicle.get_velocity()
+            spd = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
+            elapsed = time.time() - mission_start
+            mm, ss = divmod(int(elapsed), 60)
+
+            bar_y = PANEL_H * 2
+            bar_bg = pygame.Surface((DISPLAY_W, 40))
+            bar_bg.fill((15, 18, 28))
+            display.blit(bar_bg, (0, bar_y))
+            pygame.draw.line(display, mc, (0, bar_y), (DISPLAY_W, bar_y), 1)
+
+            # 左侧：任务信息
+            left_txt = f"  任务时长: {mm:02d}:{ss:02d}  |  行驶: {dist_total/1000:.2f} km  |  速度: {spd:.0f} km/h"
+            ls = font_hud.render(left_txt, True, (200, 220, 255))
+            display.blit(ls, (0, bar_y + 10))
+
+            # 右侧：模式 + 天气
+            right_txt = f"{mode_info['label']}  |  {WEATHERS[weather_idx][0]}  |  M=模式  N=天气  ESC=退出  "
+            rs = font_hud.render(right_txt, True, mc)
+            display.blit(rs, (DISPLAY_W - rs.get_width(), bar_y + 10))
+
+            pygame.display.flip()
+            world.tick()
+
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"\n  错误: {e}")
+        import traceback; traceback.print_exc()
+    finally:
+        print("\n  清理中...")
+        for s in sensors:
+            try: s.stop()
+            except: pass
+        for a in actors:
+            try: a.destroy()
+            except: pass
+        if original_settings:
+            try: world.apply_settings(original_settings)
+            except: pass
+        if air_client:
+            try:
+                air_client.armDisarm(False)
+                air_client.enableApiControl(False)
+            except: pass
+        if pygame_started:
+            try: pygame.quit()
+            except: pass
+        print("  任务结束。\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: quick_start_showcase.py
+# 大小: 15.2 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+quick_start_showcase.py — CarlaAir First Experience
+=====================================================
+Your very first CarlaAir script. Sit back and watch:
+
+  1. A Tesla spawns in the city
+  2. The drone flies over and locks on above
+  3. The car drives along the road — drone follows
+  4. 4-panel sensor display: RGB · Depth · Semantic · Drone FPV
+  5. Weather cycles automatically
+
+Usage:
+    conda activate carlaAir
+    python3 examples/quick_start_showcase.py
+
+Controls:
+    N           Next weather (manual)
+    ESC         Quit
+"""
+
+import carla
+import airsim
+import pygame
+import numpy as np
+import math
+import time
+import sys
+
+# ─── Display ──────────────────────────────────────────────
+W, H = 640, 360
+DISPLAY_W, DISPLAY_H = W * 2, H * 2
+FPS = 30
+WEATHER_CYCLE_SEC = 10.0
+DRONE_HEIGHT = 12.0   # meters above vehicle
+DRONE_BACK = 10.0     # meters behind vehicle
+
+WEATHERS = [
+    ("Clear Day",     carla.WeatherParameters.ClearNoon),
+    ("Sunset",        carla.WeatherParameters(
+        cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("Cloudy",        carla.WeatherParameters.CloudyNoon),
+    ("Light Rain",    carla.WeatherParameters.SoftRainNoon),
+    ("Night",         carla.WeatherParameters(
+        cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+    ("Heavy Storm",   carla.WeatherParameters.HardRainNoon),
+    ("Dense Fog",     carla.WeatherParameters(
+        cloudiness=90, precipitation=0, precipitation_deposits=0,
+        wind_intensity=10, sun_azimuth_angle=0, sun_altitude_angle=45,
+        fog_density=80, fog_distance=10, fog_falloff=1, wetness=0)),
+]
+
+LIDAR_RANGE = 50.0  # meters
+
+
+def depth_to_rgb(depth_image):
+    arr = np.frombuffer(depth_image.raw_data, dtype=np.uint8)
+    arr = arr.reshape((depth_image.height, depth_image.width, 4))
+    r = arr[:, :, 2].astype(np.float32)
+    g = arr[:, :, 1].astype(np.float32)
+    b = arr[:, :, 0].astype(np.float32)
+    depth = (r + g * 256.0 + b * 65536.0) / 16777215.0 * 1000.0
+    d = np.clip(depth / 80.0, 0, 1)
+    cr = np.clip(1.5 - np.abs(d * 4 - 3), 0, 1)
+    cg = np.clip(1.5 - np.abs(d * 4 - 2), 0, 1)
+    cb = np.clip(1.5 - np.abs(d * 4 - 1), 0, 1)
+    return (np.stack([cr, cg, cb], axis=-1) * 255).astype(np.uint8)
+
+
+def semantic_to_rgb(sem_image):
+    arr = np.frombuffer(sem_image.raw_data, dtype=np.uint8)
+    arr = arr.reshape((sem_image.height, sem_image.width, 4))
+    P = np.zeros((256, 3), dtype=np.uint8)
+    P[0]=[0,0,0]; P[1]=[128,64,128]; P[2]=[244,35,232]; P[3]=[70,70,70]
+    P[4]=[102,102,156]; P[5]=[190,153,153]; P[6]=[153,153,153]; P[7]=[250,170,30]
+    P[8]=[220,220,0]; P[9]=[107,142,35]; P[10]=[152,251,152]; P[11]=[70,130,180]
+    P[12]=[220,20,60]; P[14]=[0,0,142]; P[15]=[0,0,70]; P[20]=[119,11,32]
+    return P[arr[:, :, 2]]
+
+
+def calibrate_offset(world, air_client):
+    drone_actor = None
+    for a in world.get_actors():
+        if "drone" in a.type_id.lower() or "airsim" in a.type_id.lower():
+            drone_actor = a
+            break
+    if not drone_actor:
+        return 0.0, 0.0, 0.0
+    cl = drone_actor.get_location()
+    ap = air_client.getMultirotorState().kinematics_estimated.position
+    return ap.x_val - cl.x, ap.y_val - cl.y, ap.z_val - (-cl.z)
+
+
+def carla_to_ned(cx, cy, cz, ox, oy, oz):
+    return cx + ox, cy + oy, -cz + oz
+
+
+def cleanup_previous(world):
+    """Destroy leftover vehicles/sensors from previous runs so we don't get stuck."""
+    actors = world.get_actors()
+    count = 0
+    for s in actors.filter("sensor.*"):
+        try: s.stop()
+        except: pass
+        try: s.destroy(); count += 1
+        except: pass
+    for a in actors.filter("vehicle.*"):
+        try: a.destroy(); count += 1
+        except: pass
+    if count:
+        print(f"  Cleaned up {count} leftover actors from previous run")
+        time.sleep(0.5)
+
+
+def lidar_to_bev(lidar_data, img_w, img_h, max_range):
+    """Render LiDAR point cloud as a bird's-eye-view RGB image."""
+    img = np.zeros((img_h, img_w, 3), dtype=np.uint8)
+    img[:] = (15, 15, 20)  # dark background
+
+    if lidar_data is None:
+        return img
+
+    points = np.frombuffer(lidar_data.raw_data, dtype=np.float32).reshape(-1, 4)
+    if len(points) == 0:
+        return img
+
+    x = points[:, 0]  # forward
+    y = points[:, 1]  # right
+    z = points[:, 2]  # up
+
+    # Map to pixel coords (centered, forward = up)
+    px = ((y / max_range) * 0.45 + 0.5) * img_w
+    py = ((-x / max_range) * 0.45 + 0.5) * img_h
+
+    # Color by height
+    z_norm = np.clip((z + 2.0) / 6.0, 0, 1)
+    r = (np.clip(1.5 - np.abs(z_norm * 4 - 3), 0, 1) * 255).astype(np.uint8)
+    g = (np.clip(1.5 - np.abs(z_norm * 4 - 2), 0, 1) * 255).astype(np.uint8)
+    b = (np.clip(1.5 - np.abs(z_norm * 4 - 1), 0, 1) * 255).astype(np.uint8)
+
+    valid = (px >= 0) & (px < img_w) & (py >= 0) & (py < img_h)
+    px = px[valid].astype(int)
+    py = py[valid].astype(int)
+    img[py, px, 0] = r[valid]
+    img[py, px, 1] = g[valid]
+    img[py, px, 2] = b[valid]
+
+    return img
+
+
+def main():
+    actors = []
+    sensors = []
+    pygame_started = False
+    air_client = None
+
+    try:
+        # ── Connect CARLA ──
+        print("\n  Connecting to CarlaAir...")
+        carla_client = carla.Client("localhost", 2000)
+        carla_client.set_timeout(15.0)
+        world = carla_client.get_world()
+        bp_lib = world.get_blueprint_library()
+        map_name = world.get_map().name.split("/")[-1]
+
+        # ── Cleanup from previous run ──
+        cleanup_previous(world)
+
+        # ── Connect AirSim ──
+        air_client = airsim.MultirotorClient(port=41451)
+        air_client.confirmConnection()
+        air_client.enableApiControl(True)
+        air_client.armDisarm(True)
+
+        ox, oy, oz = calibrate_offset(world, air_client)
+        print(f"  Connected! Map: {map_name}")
+        print(f"  CARLA (port 2000) + AirSim (port 41451)")
+
+        # ── Weather ──
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+
+        # ── Spawn vehicle ──
+        vehicle_bp = bp_lib.find("vehicle.tesla.model3")
+        spawn_points = world.get_map().get_spawn_points()
+        vehicle = None
+        sp = None
+        for candidate in spawn_points:
+            try:
+                vehicle = world.spawn_actor(vehicle_bp, candidate)
+                sp = candidate
+                break
+            except RuntimeError:
+                continue
+        if vehicle is None:
+            raise RuntimeError("Cannot spawn vehicle — all points occupied. Try restarting CarlaAir.")
+        actors.append(vehicle)
+        veh_loc = vehicle.get_location()
+        print(f"  Vehicle: Tesla Model 3 at ({veh_loc.x:.0f}, {veh_loc.y:.0f})")
+
+        # ── Sensors on vehicle ──
+        images = {"rgb": None, "depth": None, "semantic": None}
+
+        def make_cam(sensor_type, tf, cb):
+            bp = bp_lib.find(sensor_type)
+            bp.set_attribute("image_size_x", str(W))
+            bp.set_attribute("image_size_y", str(H))
+            bp.set_attribute("fov", "100")
+            cam = world.spawn_actor(bp, tf, attach_to=vehicle)
+            cam.listen(cb)
+            actors.append(cam)
+            sensors.append(cam)
+
+        chase_tf = carla.Transform(carla.Location(x=-6.0, z=3.5), carla.Rotation(pitch=-15))
+        make_cam("sensor.camera.rgb", chase_tf,
+                 lambda img: images.__setitem__("rgb",
+                     np.frombuffer(img.raw_data, np.uint8).reshape(
+                         (img.height, img.width, 4))[:, :, :3][:, :, ::-1]))
+        make_cam("sensor.camera.depth", chase_tf,
+                 lambda img: images.__setitem__("depth", depth_to_rgb(img)))
+        make_cam("sensor.camera.semantic_segmentation", chase_tf,
+                 lambda img: images.__setitem__("semantic", semantic_to_rgb(img)))
+
+        # LiDAR on vehicle roof
+        lidar_bp = bp_lib.find("sensor.lidar.ray_cast")
+        lidar_bp.set_attribute("range", str(LIDAR_RANGE))
+        lidar_bp.set_attribute("channels", "32")
+        lidar_bp.set_attribute("points_per_second", "200000")
+        lidar_bp.set_attribute("rotation_frequency", "20")
+        lidar_bp.set_attribute("upper_fov", "15")
+        lidar_bp.set_attribute("lower_fov", "-25")
+        lidar_tf = carla.Transform(carla.Location(x=0, z=2.5))
+        lidar_sensor = world.spawn_actor(lidar_bp, lidar_tf, attach_to=vehicle)
+        lidar_sensor.listen(lambda data: images.__setitem__("lidar", data))
+        actors.append(lidar_sensor)
+        sensors.append(lidar_sensor)
+        print("  Sensors: RGB + Depth + Semantic + LiDAR (32ch)")
+
+        # ── Phase 1: Drone → fly to vehicle ──
+        print("\n  Drone taking off...")
+        air_client.takeoffAsync()
+        time.sleep(2.0)
+
+        nx, ny, nz = carla_to_ned(veh_loc.x, veh_loc.y, veh_loc.z + DRONE_HEIGHT, ox, oy, oz)
+        pose = airsim.Pose(
+            airsim.Vector3r(nx, ny, nz),
+            airsim.to_quaternion(0, 0, math.radians(sp.rotation.yaw))
+        )
+        air_client.simSetVehiclePose(pose, True)
+        time.sleep(1.0)
+        print("  Drone locked above vehicle!")
+
+        pygame.init()
+        pygame_started = True
+
+        # ── Phase 2: Start driving (Traffic Manager) ──
+        tm = carla_client.get_trafficmanager(8000)
+        tm.set_global_distance_to_leading_vehicle(2.5)
+        tm.global_percentage_speed_difference(-100.0)  # 2x speed limit (~80-90 km/h)
+        tm.set_hybrid_physics_mode(True)
+        tm.set_hybrid_physics_radius(50.0)
+        vehicle.set_autopilot(True, 8000)
+        tm.ignore_lights_percentage(vehicle, 100)      # don't stop at lights for demo
+        tm.auto_lane_change(vehicle, False)
+        tm.distance_to_leading_vehicle(vehicle, 5.0)
+        print("  Tesla cruising — drone following!\n")
+
+        # ── Pygame display ──
+        display = pygame.display.set_mode((DISPLAY_W, DISPLAY_H))
+        pygame.display.set_caption(f"CarlaAir Showcase | {map_name} | N=Weather  ESC=Quit")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 16, bold=True)
+
+        last_weather_change = time.time()
+        running = True
+        frame_count = 0
+
+        while running:
+            clock.tick(FPS)
+            frame_count += 1
+
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE:
+                        running = False
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+                        last_weather_change = time.time()
+
+            # ── Weather cycle ──
+            if time.time() - last_weather_change > WEATHER_CYCLE_SEC:
+                weather_idx = (weather_idx + 1) % len(WEATHERS)
+                world.set_weather(WEATHERS[weather_idx][1])
+                last_weather_change = time.time()
+
+            # ── Drone follow (smooth async flight, not teleport) ──
+            if frame_count % 5 == 0:  # update target every ~5 frames to avoid flooding
+                try:
+                    veh_tf = vehicle.get_transform()
+                    yaw = veh_tf.rotation.yaw
+                    yaw_rad = math.radians(yaw)
+                    cx = veh_tf.location.x - DRONE_BACK * math.cos(yaw_rad)
+                    cy = veh_tf.location.y - DRONE_BACK * math.sin(yaw_rad)
+                    cz = veh_tf.location.z + DRONE_HEIGHT
+                    nx, ny, nz = carla_to_ned(cx, cy, cz, ox, oy, oz)
+                    # moveToPositionAsync: AirSim flies smoothly toward target (no join = non-blocking)
+                    air_client.moveToPositionAsync(
+                        nx, ny, nz, velocity=15.0,
+                        drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                        yaw_mode=airsim.YawMode(False, yaw),
+                    )
+                except:
+                    pass
+
+            # ── LiDAR BEV render ──
+            lidar_bev = None
+            lidar_raw = images.get("lidar")
+            if lidar_raw is not None:
+                lidar_bev = lidar_to_bev(lidar_raw, W, H, LIDAR_RANGE)
+
+            # ── Render 2x2 ──
+            display.fill((15, 15, 20))
+            panels = [
+                ("RGB Chase Camera",        images.get("rgb")),
+                ("Depth Map",               images.get("depth")),
+                ("Semantic Segmentation",   images.get("semantic")),
+                ("LiDAR Bird's Eye View",   lidar_bev),
+            ]
+            positions = [(0, 0), (W, 0), (0, H), (W, H)]
+
+            for (label, img), (px, py) in zip(panels, positions):
+                if img is not None:
+                    try:
+                        surf = pygame.surfarray.make_surface(img.swapaxes(0, 1))
+                        if surf.get_width() != W or surf.get_height() != H:
+                            surf = pygame.transform.scale(surf, (W, H))
+                        display.blit(surf, (px, py))
+                    except:
+                        pass
+                lbl = font.render(label, True, (255, 255, 255))
+                bg = pygame.Surface((lbl.get_width() + 12, lbl.get_height() + 4))
+                bg.set_alpha(160); bg.fill((0, 0, 0))
+                display.blit(bg, (px + 4, py + 4))
+                display.blit(lbl, (px + 10, py + 6))
+
+            # HUD
+            vel = vehicle.get_velocity()
+            spd = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
+            hud = f"{WEATHERS[weather_idx][0]}  |  {spd:.0f} km/h  |  N=Weather  ESC=Quit"
+            hs = font.render(hud, True, (0, 230, 180))
+            hbg = pygame.Surface((DISPLAY_W, 24)); hbg.set_alpha(180); hbg.fill((0, 0, 0))
+            display.blit(hbg, (0, DISPLAY_H - 24))
+            display.blit(hs, (8, DISPLAY_H - 22))
+
+            pygame.display.flip()
+
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"\n  Error: {e}")
+        import traceback; traceback.print_exc()
+    finally:
+        print("\n  Cleaning up...")
+        # Stop sensors first
+        for s in sensors:
+            try: s.stop()
+            except: pass
+        # Destroy all spawned actors
+        for a in actors:
+            try: a.destroy()
+            except: pass
+        # Release AirSim
+        if air_client is not None:
+            try:
+                air_client.armDisarm(False)
+                air_client.enableApiControl(False)
+            except: pass
+        if pygame_started:
+            try: pygame.quit()
+            except: pass
+        print("  Done. Welcome to CarlaAir!\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: risk_closed_loop.py
+# 大小: 38.6 KB | 修改时间: 2026-04-27 10:59:55
+################################################################################
+
+#!/usr/bin/env python3
+"""
+risk_closed_loop.py — 空地协同巡逻 · 动态风险响应最小闭环
+===========================================================
+核心任务闭环：执行 → 风险注入 → 实时评估 → 策略响应 → 结果验证
+
+场景：Town10HD 夜间城市道路
+地面：Tesla 沿路线自主巡逻（TM autopilot）
+空中：无人机三种协同模式持续观测
+风险：定位偏差 / 通信延迟 / 闯入目标
+响应：继续跟踪 / 重规划 / 避障 / 降级运行
+
+Usage:
+    conda activate carlaAir
+    python S:\CarlaAir2\examples\risk_closed_loop.py
+"""
+
+import carla
+import airsim
+import pygame
+import numpy as np
+import math
+import time
+import json
+import os
+import random
+
+# ============================================================
+# SECTION 1 — 配置
+# ============================================================
+PW, PH = 400, 300               # 每个面板尺寸
+COLS, ROWS = 2, 2               # 2x2 网格
+DASHBOARD_H = 200               # 风险仪表盘高度
+DISPLAY_W = PW * COLS           # 800
+DISPLAY_H = PH * ROWS + DASHBOARD_H  # 800
+FPS = 30
+
+# 无人机协同模式参数
+DRONE_MODES = {
+    "patrol":    {"desc": "巡逻模式·正上方", "back": 0.0, "side": 0.0, "height": 18.0, "pitch": -60},
+    "forward":   {"desc": "超前侦察·前方上空", "back": -20.0, "side": 0.0, "height": 22.0, "pitch": -40},
+    "diag_rear": {"desc": "斜后跟随·侧后上方", "back": 12.0, "side": 10.0, "height": 16.0, "pitch": -35},
+}
+MODE_ORDER = ["patrol", "forward", "diag_rear"]
+DRONE_VELOCITY = 12.0           # drone move speed (m/s)
+
+# 天气预设（也是环境风险注入入口）
+WEATHERS = [
+    ("晴天 Clear",    carla.WeatherParameters.ClearNoon,          1),
+    ("多云 Cloudy",   carla.WeatherParameters.CloudyNoon,        2),
+    ("小雨 Light Rain", carla.WeatherParameters.SoftRainNoon,    3),
+    ("暴雨 Heavy Rain", carla.WeatherParameters.HardRainNoon,    4),
+    ("日落 Sunset",   carla.WeatherParameters(cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0), 3),
+    ("夜间 Night",    carla.WeatherParameters(cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=15, fog_distance=30, fog_falloff=2, wetness=0), 4),
+]
+DEFAULT_WEATHER = 5  # 默认夜间
+
+# 风险参数
+LOCALIZATION_BIAS_MAX = 8.0     # 定位偏差最大值 (m)
+COMM_DELAY_MS = 500             # 通信延迟 (ms)
+INTRUDER_SPEED = 8.0            # 闯入目标速度
+
+# ============================================================
+# SECTION 2 — 传感器图像处理
+# ============================================================
+def depth_to_rgb(depth_image):
+    arr = np.frombuffer(depth_image.raw_data, dtype=np.uint8)
+    arr = arr.reshape((depth_image.height, depth_image.width, 4))
+    r = arr[:,:,2].astype(np.float32); g = arr[:,:,1].astype(np.float32); b = arr[:,:,0].astype(np.float32)
+    depth = (r + g*256 + b*65536)/16777215.0 * 1000.0
+    d = np.clip(depth/80.0, 0, 1)
+    cr = np.clip(1.5-np.abs(d*4-3),0,1); cg = np.clip(1.5-np.abs(d*4-2),0,1); cb = np.clip(1.5-np.abs(d*4-1),0,1)
+    return (np.stack([cr,cg,cb],axis=-1)*255).astype(np.uint8)
+
+def semantic_to_rgb(sem_image):
+    arr = np.frombuffer(sem_image.raw_data, dtype=np.uint8)
+    arr = arr.reshape((sem_image.height, sem_image.width, 4))
+    P = np.zeros((256,3), dtype=np.uint8)
+    P[0]=[0,0,0]; P[1]=[128,64,128]; P[2]=[244,35,232]; P[3]=[70,70,70]
+    P[4]=[102,102,156]; P[5]=[190,153,153]; P[6]=[153,153,153]; P[7]=[250,170,30]
+    P[8]=[220,220,0]; P[9]=[107,142,35]; P[10]=[152,251,152]; P[11]=[70,130,180]
+    P[12]=[220,20,60]; P[14]=[0,0,142]; P[15]=[0,0,70]; P[20]=[119,11,32]
+    return P[arr[:,:,2]]
+
+# ============================================================
+# SECTION 3 — 风险引擎
+# ============================================================
+class RiskEngine:
+    """五维风险评估 + 四类响应决策"""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        # 风险注入开关
+        self.localization_bias_enabled = False
+        self.localization_bias = 0.0
+        self.localization_phase = 0.0       # 随时间振荡的相位
+        self.comm_delay_enabled = False
+        self.comm_delay_ms = 0
+        self.intruder_active = False
+        self.intruder_pos = [0.0, 0.0, -30.0]  # AirSim NED coords relative to vehicle
+        self.intruder_velocity = [1.0, 0.5, 0.0]
+
+        # 实时评估值 (0-100)
+        self.env_risk = 0       # 环境风险（天气+光照）
+        self.coord_risk = 0     # 协同风险（跟踪误差+模式失配）
+        self.conflict_risk = 0  # 冲突风险（闯入目标+空域冲突）
+        self.uncertainty = 0    # 系统不确定性（定位+感知退化）
+        self.overall_risk = 0   # 综合风险等级
+
+        # 风险门限
+        self.R_SAFE = 20        # 安全阈值
+        self.R_CAUTION = 45     # 警戒阈值
+        self.R_DANGER = 70      # 危险阈值
+        self.R_CRITICAL = 90    # 临界阈值
+
+        # 当前响应状态
+        self.response = "continue"  # continue | replan | avoid | degrade | abort
+        self.response_reason = "初始状态"
+        self.response_duration = 0.0
+        self.replan_target = None   # (back, side, height) 重规划目标
+
+        # 统计
+        self.track_error_history = []     # 跟踪误差履历
+        self.risk_history = []            # 风险等级履历
+        self.response_history = []        # 响应动作履历
+        self.events = []                  # 关键事件日志
+
+    def inject_localization_bias(self, enabled: bool):
+        self.localization_bias_enabled = enabled
+        if enabled:
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "localization_bias", "action": "ON"})
+        else:
+            self.localization_bias_enabled = False
+            self.localization_bias = 0.0
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "localization_bias", "action": "OFF"})
+
+    def inject_comm_delay(self, enabled: bool):
+        self.comm_delay_enabled = enabled
+        if enabled:
+            self.comm_delay_ms = COMM_DELAY_MS
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "comm_delay", "action": "ON", "delay_ms": COMM_DELAY_MS})
+        else:
+            self.comm_delay_ms = 0
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "comm_delay", "action": "OFF"})
+
+    def inject_intruder(self, active: bool, veh_loc, ox, oy, oz):
+        self.intruder_active = active
+        if active:
+            # intruder starts ~50m ahead at same altitude as drone
+            yaw = random.uniform(0, 2*math.pi)
+            self.intruder_pos = [
+                veh_loc.x - ox + random.uniform(-30, 30),
+                veh_loc.y - oy + random.uniform(-30, 30),
+                -(veh_loc.z + 20) + oz
+            ]
+            spd = INTRUDER_SPEED + random.uniform(-2, 3)
+            self.intruder_velocity = [spd * math.cos(yaw), spd * math.sin(yaw), random.uniform(-2, 2)]
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "intruder", "action": "SPAWN"})
+        else:
+            self.intruder_pos = [0, 0, -999]
+            self.intruder_velocity = [0, 0, 0]
+            self.events.append({"time": time.time(), "type": "risk_inject", "kind": "intruder", "action": "CLEAR"})
+
+    def update_localization_bias(self, dt):
+        """定位偏差随时间振荡 + 随机游走"""
+        if self.localization_bias_enabled:
+            self.localization_phase += dt * 0.5
+            base = 3.0 + 2.0 * math.sin(self.localization_phase)
+            walk = random.gauss(0, 0.3)
+            self.localization_bias = np.clip(base + self.localization_bias * 0.95 + walk, 0, LOCALIZATION_BIAS_MAX)
+        else:
+            self.localization_bias *= 0.9  # 衰减
+
+    def update_intruder(self, dt):
+        """闯入目标运动更新"""
+        if self.intruder_active:
+            self.intruder_pos[0] += self.intruder_velocity[0] * dt
+            self.intruder_pos[1] += self.intruder_velocity[1] * dt
+            self.intruder_pos[2] += self.intruder_velocity[2] * dt
+
+    def assess(self, weather_idx: int, track_error: float, drone_mode: str,
+               drone_altitude: float, vehicle_speed_ms: float, intruder_distance: float):
+        """
+        实时风险评估
+        Returns: (env_risk, coord_risk, conflict_risk, uncertainty, overall)
+        """
+        wname, _, wrisk = WEATHERS[weather_idx]
+
+        # 1. 环境风险 (0-100): 天气 + 光照
+        self.env_risk = wrisk * 20
+        if weather_idx == 5:  # 夜间加成
+            self.env_risk += 20
+        self.env_risk = min(100, self.env_risk)
+
+        # 2. 协同风险 (0-100): 跟踪误差 + 模式适配 + 通信延迟
+        error_factor = min(track_error / 5.0 * 60, 60)  # 5m误差→60分
+        delay_factor = (self.comm_delay_ms / 1000.0) * 30 if self.comm_delay_enabled else 0
+        self.coord_risk = min(100, error_factor + delay_factor + 5)
+
+        # 3. 冲突风险 (0-100): 闯入目标距离 + 速度
+        if self.intruder_active and intruder_distance > 0:
+            dist_factor = max(0, (50 - intruder_distance) / 50 * 80)  # 50m→0%, 0m→80%
+            self.conflict_risk = min(100, dist_factor + 10)
+        else:
+            self.conflict_risk = max(0, self.conflict_risk - 2)  # 无闯入时衰减
+
+        # 4. 系统不确定性 (0-100): 定位偏差 + 感知退化
+        bias_factor = (self.localization_bias / LOCALIZATION_BIAS_MAX) * 60
+        night_factor = 15 if weather_idx >= 5 else 0  # 夜间感知退化
+        self.uncertainty = min(100, bias_factor + night_factor + 5)
+
+        # 综合风险 = 加权平均（冲突 > 协同 > 环境 > 不确定性）
+        self.overall_risk = int(
+            0.15 * self.env_risk +
+            0.25 * self.coord_risk +
+            0.35 * self.conflict_risk +
+            0.25 * self.uncertainty
+        )
+
+        # 记录履历（每30帧记录一次）
+        self.risk_history.append({
+            "time": time.time(),
+            "overall": self.overall_risk,
+            "env": self.env_risk,
+            "coord": self.coord_risk,
+            "conflict": self.conflict_risk,
+            "uncertainty": self.uncertainty,
+            "track_error": track_error,
+            "response": self.response,
+        })
+        if len(self.risk_history) > 500:
+            self.risk_history = self.risk_history[-300:]
+
+        return self.env_risk, self.coord_risk, self.conflict_risk, self.uncertainty, self.overall_risk
+
+    def decide_response(self, drone_mode: str, current_params: dict) -> tuple:
+        """
+        根据风险等级决策响应
+        Returns: (response_type, reason, new_params_or_None)
+        """
+        r = self.overall_risk
+        prev = self.response
+
+        if r < self.R_SAFE:
+            resp = "continue"
+            reason = f"风险 {r} < {self.R_SAFE}，维持当前模式"
+            params = None
+        elif r < self.R_CAUTION:
+            resp = "continue"
+            reason = f"风险 {r} 低，可接受范围内"
+            params = None
+        elif r < self.R_DANGER:
+            resp = "replan"
+            reason = self._replan_reason()
+            params = self._replan_params(drone_mode)
+        elif r < self.R_CRITICAL:
+            if self.intruder_active:
+                resp = "avoid"
+                reason = f"闯入目标逼近，距离 {self._intruder_dist_cache:.1f}m，执行避障"
+                params = {"drone_height": current_params["height"] + 10, "hover": True}
+            else:
+                resp = "degrade"
+                reason = f"高风险 {r}，降级运行"
+                params = {"drone_height": current_params["height"] + 8, "slow_down": True}
+        else:
+            resp = "degrade"
+            reason = f"临界风险 {r}，严重降级 / 建议中止"
+            params = {"drone_height": current_params["height"] + 15, "abort_recommended": True}
+
+        # 状态变化时记录
+        if resp != prev:
+            self.events.append({
+                "time": time.time(),
+                "type": "response",
+                "from": prev, "to": resp,
+                "risk": r, "reason": reason,
+            })
+
+        self.response = resp
+        self.response_reason = reason
+        self.response_duration += 1.0 / FPS
+        if resp != prev:
+            self.response_duration = 0.0
+            self.response_history.append({"time": time.time(), "response": resp, "risk": r, "reason": reason})
+        return resp, reason, params
+
+    _intruder_dist_cache = 999.0
+
+    def _replan_reason(self) -> str:
+        parts = []
+        if self.coord_risk > 30:
+            parts.append(f"协同风险高({self.coord_risk:.0f})")
+        if self.conflict_risk > 25:
+            parts.append(f"冲突风险({self.conflict_risk:.0f})")
+        if self.uncertainty > 25:
+            parts.append(f"定位偏差({self.localization_bias:.1f}m)")
+        return "重规划: " + (", ".join(parts) if parts else "综合风险升高")
+
+    def _replan_params(self, mode: str) -> dict:
+        """重规划：提高高度 + 调整相对位置"""
+        base = DRONE_MODES[mode]
+        new_height = base["height"] + random.uniform(5, 10)
+        return {"drone_height": new_height}
+
+
+# ============================================================
+# SECTION 4 — 可视化渲染
+# ============================================================
+def pil_to_surf(img_array):
+    """numpy (H,W,3) RGB → pygame Surface"""
+    return pygame.surfarray.make_surface(img_array.swapaxes(0, 1))
+
+def draw_panel(display, img, x, y, w, h, label, font, border_color=(60,60,80)):
+    pygame.draw.rect(display, border_color, (x-1, y-1, w+2, h+2), 1)
+    if img is not None:
+        try:
+            surf = pil_to_surf(img)
+            if surf.get_size() != (w, h):
+                surf = pygame.transform.scale(surf, (w, h))
+            display.blit(surf, (x, y))
+        except:
+            # 如果swapaxes失败，fallback
+            try:
+                surf = pygame.surfarray.make_surface(img)
+                if surf.get_size() != (w, h):
+                    surf = pygame.transform.scale(surf, (w, h))
+                display.blit(surf, (x, y))
+            except:
+                pass
+    # Label
+    if label:
+        lbl = font.render(label, True, (255, 255, 255))
+        bg = pygame.Surface((lbl.get_width()+10, lbl.get_height()+4))
+        bg.set_alpha(160); bg.fill((0,0,0))
+        display.blit(bg, (x+3, y+3))
+        display.blit(lbl, (x+8, y+5))
+
+def draw_risk_dashboard(display, x, y, w, h, engine: RiskEngine, mode: str, mission_time: float,
+                         track_error: float, weather_name: str, font, font_sm):
+    """绘制风险仪表盘"""
+    # 背景
+    pygame.draw.rect(display, (12, 12, 22), (x, y, w, h))
+    pygame.draw.rect(display, (50, 50, 70), (x, y, w, h), 2)
+
+    # 标题
+    title = font.render("■ 动态风险评估仪表盘", True, (200, 200, 255))
+    display.blit(title, (x+8, y+6))
+
+    # 实时状态栏
+    status = font_sm.render(
+        f"任务时长: {mission_time:.0f}s | 模式: {DRONE_MODES[mode]['desc']} "
+        f"| 跟踪误差: {track_error:.1f}m | 天气: {weather_name}",
+        True, (180, 180, 200))
+    display.blit(status, (x+8, y+28))
+
+    # 四维风险条形图
+    bar_y = y + 50
+    bar_h = 16
+    gap = 4
+    dims = [
+        ("环境 ENV", engine.env_risk, (100, 200, 255)),
+        ("协同 COORD", engine.coord_risk, (255, 200, 100)),
+        ("冲突 CONFLICT", engine.conflict_risk, (255, 100, 100)),
+        ("不确定 UNCERT", engine.uncertainty, (200, 150, 255)),
+    ]
+    max_bar_w = w - 140
+    for i, (label, val, color) in enumerate(dims):
+        ly = bar_y + i * (bar_h + gap)
+        lbl = font_sm.render(label, True, (180, 180, 200))
+        display.blit(lbl, (x+8, ly))
+        bw = int(val / 100.0 * max_bar_w)
+        pygame.draw.rect(display, (40,40,60), (x+100, ly, max_bar_w, bar_h))
+        pygame.draw.rect(display, color, (x+100, ly, bw, bar_h))
+        vl = font_sm.render(f"{val:.0f}", True, (255,255,255))
+        display.blit(vl, (x+100+bw+4, ly))
+
+    # 综合风险等级
+    overall_y = bar_y + len(dims)*(bar_h+gap) + 8
+    r = engine.overall_risk
+    if r < engine.R_SAFE:
+        rcolor = (50, 220, 80); rlabel = "🟢 安全 SAFE"
+    elif r < engine.R_CAUTION:
+        rcolor = (180, 220, 50); rlabel = "🟡 注意 CAUTION"
+    elif r < engine.R_DANGER:
+        rcolor = (255, 180, 30); rlabel = "🟠 警戒 DANGER"
+    elif r < engine.R_CRITICAL:
+        rcolor = (255, 80, 50); rlabel = "🔴 危险 CRITICAL"
+    else:
+        rcolor = (255, 30, 30); rlabel = "⛔ 临界 ABORT"
+
+    ol = font.render(f"综合风险: {r:.0f}/100  {rlabel}", True, rcolor)
+    display.blit(ol, (x+8, overall_y))
+
+    # 响应状态
+    resp_y = overall_y + 22
+    resp_map = {"continue": ("继续跟踪", (100,220,100)), "replan": ("重规划", (220,220,80)),
+                "avoid": ("避障响应", (255,140,60)), "degrade": ("降级运行", (255,60,60))}
+    resp_label, resp_color = resp_map.get(engine.response, (engine.response, (200,200,200)))
+    rl = font.render(f"当前响应: {resp_label}  |  {engine.response_reason}", True, resp_color)
+    display.blit(rl, (x+8, resp_y))
+
+    # 风险注入状态
+    inj_y = resp_y + 20
+    inj_parts = []
+    if engine.localization_bias_enabled:
+        inj_parts.append(f"定位偏差 ON ({engine.localization_bias:.1f}m)")
+    if engine.comm_delay_enabled:
+        inj_parts.append(f"通信延迟 ON ({engine.comm_delay_ms}ms)")
+    if engine.intruder_active:
+        inj_parts.append("闯入目标 ACTIVE")
+    if not inj_parts:
+        inj_parts.append("无风险注入")
+    il = font_sm.render(" | ".join(inj_parts), True,
+                         (255,100,100) if inj_parts else (100,200,100))
+    display.blit(il, (x+8, inj_y))
+
+    # 操作提示
+    tp = font_sm.render("键盘: M=模式切换  N=天气  1=定位偏差  2=通信延迟  3=闯入目标  R=重置风险  ESC=安全退出",
+                        True, (140, 140, 170))
+    display.blit(tp, (x+8, h-20))
+
+def draw_overview(display, x, y, w, h, vehicle, drone_ned, ox, oy, oz, intruder_ned, engine, font_sm):
+    """全局总览鸟瞰图（2D 俯视简图）"""
+    pygame.draw.rect(display, (10, 10, 20), (x, y, w, h))
+    pygame.draw.rect(display, (50, 50, 70), (x, y, w, h), 1)
+
+    lbl = font_sm.render("全局总览 Overview", True, (180, 180, 220))
+    display.blit(lbl, (x+5, y+4))
+
+    try:
+        vl = vehicle.get_transform()
+        # 坐标中心
+        cx = x + w//2; cy = y + h//2
+        scale = 2.5  # px/m
+
+        # 道路网格
+        for gx in range(-50, 51, 10):
+            px = int(cx + gx * scale)
+            if x <= px <= x+w:
+                pygame.draw.line(display, (25,25,40), (px, y+20), (px, y+h), 1)
+        for gy in range(-50, 51, 10):
+            py = int(cy + gy * scale)
+            if y+20 <= py <= y+h:
+                pygame.draw.line(display, (25,25,40), (x, py), (x+w, py), 1)
+
+        # 车辆位置（中心）
+        vx = cx; vy = cy
+        yaw_rad = math.radians(vl.rotation.yaw)
+        car_size = 3
+        pts = [(int(vx+car_size*math.cos(yaw_rad)), int(vy-car_size*math.sin(yaw_rad))),
+               (int(vx-car_size*0.7*math.cos(yaw_rad)-car_size*0.6*math.sin(yaw_rad)), int(vy+car_size*0.7*math.sin(yaw_rad)-car_size*0.6*math.cos(yaw_rad))),
+               (int(vx-car_size*0.7*math.cos(yaw_rad)+car_size*0.6*math.sin(yaw_rad)), int(vy+car_size*0.7*math.sin(yaw_rad)+car_size*0.6*math.cos(yaw_rad)))]
+        pygame.draw.polygon(display, (0, 200, 255), pts)
+
+        # 无人机位置
+        dx = drone_ned[0]; dy = drone_ned[1]
+        upx = int(cx + dx*scale); upy = int(cy - dy*scale)
+        if x <= upx <= x+w and y+20 <= upy <= y+h:
+            pygame.draw.circle(display, (255, 200, 0), (upx, upy), 6)
+            pygame.draw.circle(display, (255, 150, 0), (upx, upy), 6, 1)
+            # 无人机视野锥
+            cone = 8
+            cone_pts = [
+                (upx, upy),
+                (int(upx-cone*math.cos(yaw_rad-0.6)), int(upy+cone*math.sin(yaw_rad-0.6))),
+                (int(upx-cone*math.cos(yaw_rad+0.6)), int(upy+cone*math.sin(yaw_rad+0.6))),
+            ]
+            pygame.draw.polygon(display, (255,200,0,40), cone_pts, 1)
+
+        # 闯入目标
+        if engine.intruder_active:
+            ipx = int(cx + intruder_ned[0]*scale); ipy = int(cy - intruder_ned[1]*scale)
+            if x <= ipx <= x+w and y+20 <= ipy <= y+h:
+                pygame.draw.circle(display, (255, 50, 50), (ipx, ipy), 7, 2)
+                # 速度方向
+                spd = math.sqrt(intruder_ned[3]**2 + intruder_ned[4]**2)
+                if spd > 0.1:
+                    dir_x = intruder_ned[3]/spd * 10
+                    dir_y = -intruder_ned[4]/spd * 10
+                    pygame.draw.line(display, (255, 80, 80), (ipx, ipy),
+                                     (int(ipx+dir_x), int(ipy+dir_y)), 2)
+
+        # 图例
+        leg_y = h - 40
+        pygame.draw.circle(display, (0,200,255), (x+20, leg_y), 4)
+        display.blit(font_sm.render("车辆", True, (150,150,170)), (x+30, leg_y-6))
+        pygame.draw.circle(display, (255,200,0), (x+70, leg_y), 4)
+        display.blit(font_sm.render("无人机", True, (150,150,170)), (x+80, leg_y-6))
+        if engine.intruder_active:
+            pygame.draw.circle(display, (255,50,50), (x+140, leg_y), 4, 1)
+            display.blit(font_sm.render("闯入", True, (200,100,100)), (x+150, leg_y-6))
+
+    except Exception:
+        pass
+
+
+# ============================================================
+# SECTION 5 — 主任务循环
+# ============================================================
+def main():
+    actors = []; sensors = []; air_client = None
+    pygame_started = False
+    engine = RiskEngine()
+
+    # 用于通信延迟的状态缓存
+    delayed_state = {"transform": None, "velocity": None, "timestamp": 0}
+    
+    # 任务日志
+    mission_log_path = os.path.join(os.path.dirname(__file__), "..", "recordings", "risk_closed_loop_log.json")
+
+    try:
+        # ── 连接 ──
+        print("\n" + "="*60)
+        print("  空地协同巡逻 · 动态风险响应最小闭环")
+        print("  场景: Town10HD · 夜间")
+        print("="*60 + "\n")
+        print("  Connecting to CarlaAir...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(15.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+        map_name = world.get_map().name.split("/")[-1]
+
+        # ── 清理 ──
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for v in world.get_actors().filter("vehicle.*"):
+            try: v.destroy()
+            except: pass
+        time.sleep(0.5)
+
+        # ── AirSim ──
+        air_client = airsim.MultirotorClient(port=41451)
+        air_client.confirmConnection()
+        air_client.enableApiControl(True)
+        air_client.armDisarm(True)
+
+        # 坐标偏移校准
+        ox, oy, oz = 0.0, 0.0, 0.0
+        for a in world.get_actors():
+            if "drone" in a.type_id.lower() or "airsim" in a.type_id.lower():
+                cl = a.get_location()
+                ap = air_client.getMultirotorState().kinematics_estimated.position
+                ox = ap.x_val - cl.x; oy = ap.y_val - cl.y; oz = ap.z_val - (-cl.z)
+                break
+
+        # ── 天气：默认夜间 ──
+        weather_idx = DEFAULT_WEATHER
+        world.set_weather(WEATHERS[DEFAULT_WEATHER][1])
+
+        # ── 生成车辆 ──
+        vehicle_bp = bp_lib.find("vehicle.tesla.model3")
+        spawn_points = world.get_map().get_spawn_points()
+        vehicle = None; sp = None
+        for candidate in spawn_points:
+            try:
+                vehicle = world.spawn_actor(vehicle_bp, candidate)
+                sp = candidate
+                break
+            except RuntimeError:
+                continue
+        if not vehicle:
+            raise RuntimeError("无法生成车辆。请重启 CarlaAir。")
+        actors.append(vehicle)
+        vl = vehicle.get_location()
+        print(f"  Vehicle: Tesla @ ({vl.x:.0f}, {vl.y:.0f})")
+
+        # ── 传感器 ──
+        images = {"ground": None, "semantic": None, "depth": None}
+        lidar_data = [None]
+
+        def make_sensor(sensor_type, transform, callback):
+            bp = bp_lib.find(sensor_type)
+            if "camera" in sensor_type:
+                bp.set_attribute("image_size_x", str(PW))
+                bp.set_attribute("image_size_y", str(PH))
+                bp.set_attribute("fov", "100")
+            cam = world.spawn_actor(bp, transform, attach_to=vehicle)
+            cam.listen(callback)
+            actors.append(cam); sensors.append(cam)
+
+        # 地面前视
+        make_sensor("sensor.camera.rgb",
+            carla.Transform(carla.Location(x=2.0, z=2.0), carla.Rotation(pitch=-10)),
+            lambda img: images.__setitem__("ground",
+                np.frombuffer(img.raw_data, np.uint8).reshape((img.height, img.width, 4))[:,:,:3][:,:,::-1]))
+        # 语义分割
+        make_sensor("sensor.camera.semantic_segmentation",
+            carla.Transform(carla.Location(x=2.0, z=2.0), carla.Rotation(pitch=-10)),
+            lambda img: images.__setitem__("semantic", semantic_to_rgb(img)))
+        # 深度图
+        make_sensor("sensor.camera.depth",
+            carla.Transform(carla.Location(x=2.0, z=2.0), carla.Rotation(pitch=-10)),
+            lambda img: images.__setitem__("depth", depth_to_rgb(img)))
+
+        # ── 无人机起飞 ──
+        print("  Drone taking off...")
+        air_client.takeoffAsync()
+        time.sleep(2.5)
+
+        nz_drone = -(vl.z + DRONE_MODES["patrol"]["height"]) + oz
+        air_client.simSetVehiclePose(airsim.Pose(
+            airsim.Vector3r(vl.x+ox, vl.y+oy, nz_drone),
+            airsim.to_quaternion(0, 0, math.radians(sp.rotation.yaw))), True)
+        time.sleep(1.0)
+
+        # ── 车辆 Traffic Manager ──
+        tm = client.get_trafficmanager(8000)
+        tm.set_global_distance_to_leading_vehicle(2.5)
+        tm.global_percentage_speed_difference(-30.0)  # 相对温和的速度
+        tm.set_hybrid_physics_mode(True)
+        tm.set_hybrid_physics_radius(70.0)
+        vehicle.set_autopilot(True, 8000)
+        tm.auto_lane_change(vehicle, False)
+        tm.distance_to_leading_vehicle(vehicle, 8.0)
+        print("  Vehicle on patrol (TM autopilot)")
+
+        # ── Pygame ──
+        pygame.init(); pygame_started = True
+        display = pygame.display.set_mode((DISPLAY_W, DISPLAY_H))
+        pygame.display.set_caption("CarlaAir · 空地协同动态风险响应闭环 | N=天气 M=模式 1/2/3=风险 R=重置")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 14, bold=True)
+        font_sm = pygame.font.SysFont("monospace", 12)
+
+        # 初始状态
+        drone_mode = "patrol"
+        mission_time = 0.0
+        frame_count = 0
+        running = True
+        mission_distance = 0.0
+        prev_location = vehicle.get_location()
+
+        # 延迟状态初始化
+        delayed_state["transform"] = vehicle.get_transform()
+        delayed_state["velocity"] = vehicle.get_velocity()
+        delayed_state["timestamp"] = time.time()
+
+        print("\n  ✅ 闭环就绪！")
+        print("  M=模式  N=天气  1=定位偏差  2=通信延迟  3=闯入目标  R=重置  ESC=安全退出\n")
+
+        while running:
+            dt = clock.tick(FPS) / 1000.0
+            frame_count += 1
+            mission_time += dt
+
+            # ── 键盘事件 ──
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE:
+                        running = False
+                        engine.events.append({"time": time.time(), "type": "mission", "action": "ABORT", "mode": "user_esc"})
+                    elif ev.key == pygame.K_m:
+                        idx = (MODE_ORDER.index(drone_mode) + 1) % len(MODE_ORDER)
+                        drone_mode = MODE_ORDER[idx]
+                        engine.events.append({"time": time.time(), "type": "drone", "action": "mode_switch", "to": drone_mode})
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+                        engine.events.append({"time": time.time(), "type": "weather", "action": "change", "to": WEATHERS[weather_idx][0], "risk": WEATHERS[weather_idx][2]})
+                    elif ev.key == pygame.K_1:
+                        engine.inject_localization_bias(not engine.localization_bias_enabled)
+                    elif ev.key == pygame.K_2:
+                        engine.inject_comm_delay(not engine.comm_delay_enabled)
+                    elif ev.key == pygame.K_3:
+                        vl = vehicle.get_location()
+                        engine.inject_intruder(not engine.intruder_active, vl, ox, oy, oz)
+                    elif ev.key == pygame.K_r:
+                        engine.reset()
+                        engine.events.append({"time": time.time(), "type": "mission", "action": "RESET"})
+
+            # ── 风险注入更新 ──
+            engine.update_localization_bias(dt)
+            engine.update_intruder(dt)
+
+            # ── 通信延迟：获取"延迟状态" ──
+            now = time.time()
+            actual_transform = vehicle.get_transform()
+            actual_velocity = vehicle.get_velocity()
+
+            if engine.comm_delay_enabled:
+                # 每 100ms 更新一次缓存，模拟延迟
+                if now - delayed_state["timestamp"] > 0.1:
+                    delayed_state["transform"] = actual_transform
+                    delayed_state["velocity"] = actual_velocity
+                    delayed_state["timestamp"] = now
+                # 使用延迟状态
+                veh_tf = delayed_state["transform"]
+                veh_vel = delayed_state["velocity"]
+            else:
+                veh_tf = actual_transform
+                veh_vel = actual_velocity
+                delayed_state["transform"] = actual_transform
+                delayed_state["timestamp"] = now
+
+            # ── 计算跟踪误差 ──
+            drone_state = air_client.getMultirotorState()
+            dp = drone_state.kinematics_estimated.position
+            mode_params = DRONE_MODES[drone_mode]
+            yaw_d = veh_tf.rotation.yaw; yr = math.radians(yaw_d)
+            target_x = veh_tf.location.x - mode_params["back"] * math.cos(yr) - mode_params["side"] * math.sin(yr)
+            target_y = veh_tf.location.y - mode_params["back"] * math.sin(yr) + mode_params["side"] * math.cos(yr)
+            target_z = veh_tf.location.z + mode_params["height"]
+
+            drone_carla_x = dp.x_val - ox
+            drone_carla_y = dp.y_val - oy
+            drone_carla_z = -(dp.z_val - oz)
+
+            track_error = math.sqrt(
+                (drone_carla_x - target_x)**2 +
+                (drone_carla_y - target_y)**2 +
+                (drone_carla_z - target_z)**2
+            )
+            engine.track_error_history.append(track_error)
+            if len(engine.track_error_history) > 100:
+                engine.track_error_history = engine.track_error_history[-80:]
+
+            # ── 闯入者距离计算 ──
+            intruder_dist = 999.0
+            intruder_ned_in_world = [0,0,0,0,0]  # x, y, z, vx, vy (relative to vehicle)
+            if engine.intruder_active:
+                ip = engine.intruder_pos
+                # intruder in Carla world coords
+                icx = ip[0] - ox; icy = ip[1] - oy; icz = -(ip[2] - oz)
+                # distance from drone
+                intruder_dist = math.sqrt((icx-drone_carla_x)**2 + (icy-drone_carla_y)**2 + (icz-drone_carla_z)**2)
+                engine._intruder_dist_cache = intruder_dist
+                intruder_ned_in_world = [
+                    icx - veh_tf.location.x, icy - veh_tf.location.y,
+                    icz, ip[3], ip[4]
+                ]
+
+            # ── 实时风险评估 ──
+            veh_speed = math.sqrt(veh_vel.x**2 + veh_vel.y**2) if engine.comm_delay_enabled \
+                else math.sqrt(actual_velocity.x**2 + actual_velocity.y**2)
+            engine.assess(weather_idx, track_error, drone_mode, mode_params["height"], veh_speed, intruder_dist)
+
+            # ── 策略响应 ──
+            resp, reason, resp_params = engine.decide_response(drone_mode, mode_params)
+
+            effective_height = mode_params["height"]
+            effective_back = mode_params["back"]
+            effective_side = mode_params["side"]
+            should_hover = False
+
+            if resp in ("replan", "degrade") and resp_params:
+                if "drone_height" in resp_params:
+                    effective_height = max(effective_height + 5, resp_params["drone_height"])
+                    effective_back = min(effective_back, 5.0)  # 拉近
+            if resp == "avoid" and resp_params:
+                effective_height = resp_params.get("drone_height", effective_height)
+                should_hover = resp_params.get("hover", False)
+
+            # ── 定位偏差：加到目标位置 ──
+            bias_x = 0.0; bias_y = 0.0
+            if engine.localization_bias_enabled and engine.localization_bias > 0.1:
+                bias_angle = engine.localization_phase * 1.7
+                bias_x = engine.localization_bias * math.cos(bias_angle)
+                bias_y = engine.localization_bias * math.sin(bias_angle)
+
+            # ── 无人机目标位置（应用所有修正） ──
+            final_target_x = target_x + bias_x
+            final_target_y = target_y + bias_y
+            final_target_z = max(veh_tf.location.z + 5, veh_tf.location.z + effective_height)
+
+            # ── 无人机控制 ──
+            if should_hover:
+                # 避障：悬停并上升
+                if frame_count % 2 == 0:
+                    air_client.moveToPositionAsync(
+                        drone_carla_x + ox, drone_carla_y + oy,
+                        -(final_target_z) + oz, 8.0,
+                        drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                        yaw_mode=airsim.YawMode(False, yaw_d))
+            elif frame_count % 5 == 0:  # 每5帧更新一次，避免 flooding
+                nx = final_target_x + ox; ny = final_target_y + oy; nz = -final_target_z + oz
+                vel = DRONE_VELOCITY * 0.6 if resp == "degrade" else DRONE_VELOCITY
+                air_client.moveToPositionAsync(
+                    nx, ny, nz, vel,
+                    drivetrain=airsim.DrivetrainType.MaxDegreeOfFreedom,
+                    yaw_mode=airsim.YawMode(False, yaw_d))
+
+            # ── 行驶距离 ──
+            current_loc = actual_transform.location
+            mission_distance += math.sqrt(
+                (current_loc.x-prev_location.x)**2 + (current_loc.y-prev_location.y)**2)
+            prev_location = current_loc
+
+            # ── 渲染 ──
+            display.fill((8, 8, 16))
+
+            # 2x2 面板
+            panel_slots = [
+                ("ground", 0, 0, "地面前视 Ground Front"),
+                ("semantic", PW, 0, "语义分割 Semantic Seg"),
+                ("depth", 0, PH, "深度图 Depth Map"),
+            ]
+            for key, px, py, label in panel_slots:
+                draw_panel(display, images.get(key), px, py, PW, PH, label, font_sm)
+
+            # 全局总览（位置：右下角面板）
+            draw_overview(display, PW, PH, PW, PH, vehicle,
+                [
+                    drone_carla_x - veh_tf.location.x,
+                    drone_carla_y - veh_tf.location.y,
+                    drone_carla_z - veh_tf.location.z,
+                ], ox, oy, oz, intruder_ned_in_world, engine, font_sm)
+
+            # 风险仪表盘
+            dashboard_y = PH * ROWS
+            draw_risk_dashboard(display, 0, dashboard_y, DISPLAY_W, DASHBOARD_H,
+                               engine, drone_mode, mission_time, track_error,
+                               WEATHERS[weather_idx][0], font, font_sm)
+
+            # HUD
+            hud = font_sm.render(
+                f"CarlaAir 闭环 | {WEATHERS[weather_idx][0]} | 模式: {DRONE_MODES[drone_mode]['desc']} "
+                f"| 里程: {mission_distance:.0f}m | {veh_speed*3.6:.0f}km/h | 风险: {engine.overall_risk}/100",
+                True, (160, 200, 255))
+            hbg = pygame.Surface((DISPLAY_W, 18)); hbg.set_alpha(140); hbg.fill((0,0,0))
+            display.blit(hbg, (0, 0))
+            display.blit(hud, (6, 2))
+
+            pygame.display.flip()
+
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        print(f"\n  Error: {e}")
+        import traceback; traceback.print_exc()
+    finally:
+        # ── 安全退出 ──
+        print("\n  安全退出中...")
+
+        # 保存履历
+        try:
+            os.makedirs(os.path.dirname(mission_log_path), exist_ok=True)
+            summary = {
+                "mission_duration_s": mission_time,
+                "mission_distance_m": mission_distance,
+                "final_weather": WEATHERS[weather_idx][0],
+                "final_mode": drone_mode,
+                "events": engine.events,
+                "response_history": engine.response_history,
+                "risk_snapshots": engine.risk_history[-20:] if engine.risk_history else [],
+                "track_error_mean": np.mean(engine.track_error_history) if engine.track_error_history else 0,
+                "track_error_max": np.max(engine.track_error_history) if engine.track_error_history else 0,
+            }
+            with open(mission_log_path, 'w', encoding='utf-8') as f:
+                json.dump(summary, f, indent=2, ensure_ascii=False, default=str)
+            print(f"  📊 任务日志: {mission_log_path}")
+        except Exception as e:
+            print(f"  ⚠ 日志保存失败: {e}")
+
+        # 停止传感器
+        for s in sensors:
+            try: s.stop()
+            except: pass
+        # 销毁 actor
+        for a in actors:
+            try: a.destroy()
+            except: pass
+        # 释放 AirSim
+        if air_client:
+            try: air_client.armDisarm(False); air_client.enableApiControl(False)
+            except: pass
+        if pygame_started:
+            try: pygame.quit()
+            except: pass
+
+        print("  " + "="*60)
+        print(f"  任务总结: 时长 {mission_time:.0f}s | 里程 {mission_distance:.0f}m")
+        print(f"  平均跟踪误差: {np.mean(engine.track_error_history):.2f}m" if engine.track_error_history else "")
+        print(f"  风险事件: {len([e for e in engine.events if e['type']=='risk_inject'])} 次")
+        print(f"  响应动作: {len(engine.response_history)} 次")
+        print("  " + "="*60 + "\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: sensor_gallery.py
+# 大小: 10.4 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+sensor_gallery.py — 6-grid sensor showcase
+============================================
+Attach 6 different sensors to one vehicle, display them all in a 3x2 grid.
+
+  RGB Camera · Depth Map · Semantic Segmentation
+  Instance Seg · LiDAR BEV · Optical Flow (DVS)
+
+Usage:
+    python3 examples/sensor_gallery.py
+
+Controls:
+    N           Next weather
+    ESC         Quit
+"""
+
+import carla
+import pygame
+import numpy as np
+import math
+import time
+
+PW, PH = 427, 360    # each panel
+DISPLAY_W, DISPLAY_H = PW * 3, PH * 2  # 3x2 grid
+LIDAR_RANGE = 50.0
+
+
+def depth_to_rgb(img):
+    arr = np.frombuffer(img.raw_data, dtype=np.uint8).reshape((img.height, img.width, 4))
+    r, g, b = arr[:,:,2].astype(np.float32), arr[:,:,1].astype(np.float32), arr[:,:,0].astype(np.float32)
+    d = np.clip((r + g*256 + b*65536) / 16777215 * 1000 / 80, 0, 1)
+    cr = np.clip(1.5 - np.abs(d*4-3), 0, 1)
+    cg = np.clip(1.5 - np.abs(d*4-2), 0, 1)
+    cb = np.clip(1.5 - np.abs(d*4-1), 0, 1)
+    return (np.stack([cr,cg,cb], axis=-1)*255).astype(np.uint8)
+
+
+def semantic_to_rgb(img):
+    arr = np.frombuffer(img.raw_data, dtype=np.uint8).reshape((img.height, img.width, 4))
+    P = np.zeros((256,3), dtype=np.uint8)
+    P[0]=[0,0,0]; P[1]=[128,64,128]; P[2]=[244,35,232]; P[3]=[70,70,70]
+    P[4]=[102,102,156]; P[5]=[190,153,153]; P[6]=[153,153,153]; P[7]=[250,170,30]
+    P[8]=[220,220,0]; P[9]=[107,142,35]; P[10]=[152,251,152]; P[11]=[70,130,180]
+    P[12]=[220,20,60]; P[14]=[0,0,142]; P[15]=[0,0,70]; P[20]=[119,11,32]
+    return P[arr[:,:,2]]
+
+
+def instance_to_rgb(img):
+    """Color each instance ID with a unique hue."""
+    arr = np.frombuffer(img.raw_data, dtype=np.uint8).reshape((img.height, img.width, 4))
+    # Instance = R + G*256 (unique per actor)
+    ids = arr[:,:,2].astype(np.uint32) + arr[:,:,1].astype(np.uint32) * 256
+    # Hash to color
+    r = ((ids * 137 + 17) % 256).astype(np.uint8)
+    g = ((ids * 71 + 53) % 256).astype(np.uint8)
+    b = ((ids * 43 + 97) % 256).astype(np.uint8)
+    # Background = dark
+    bg = ids == 0
+    r[bg] = 15; g[bg] = 15; b[bg] = 20
+    return np.stack([r,g,b], axis=-1)
+
+
+def dvs_to_rgb(events, w, h):
+    """Render DVS events as red/blue on black."""
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    if events is None:
+        return img
+    arr = np.frombuffer(events.raw_data, dtype=[
+        ('x', np.uint16), ('y', np.uint16), ('t', np.int64), ('pol', np.bool_)])
+    if len(arr) == 0:
+        return img
+    x = np.clip(arr['x'], 0, w-1)
+    y = np.clip(arr['y'], 0, h-1)
+    pol = arr['pol']
+    img[y[pol], x[pol]] = [0, 80, 255]     # positive = blue
+    img[y[~pol], x[~pol]] = [255, 40, 40]  # negative = red
+    return img
+
+
+def lidar_bev(data, w, h, max_r):
+    img = np.full((h, w, 3), 15, dtype=np.uint8)
+    if data is None: return img
+    pts = np.frombuffer(data.raw_data, dtype=np.float32).reshape(-1, 4)
+    if len(pts) == 0: return img
+    px = ((pts[:,1]/max_r)*0.45+0.5)*w
+    py = ((-pts[:,0]/max_r)*0.45+0.5)*h
+    z = np.clip((pts[:,2]+2)/6, 0, 1)
+    valid = (px>=0)&(px<w)&(py>=0)&(py<h)
+    px, py, z = px[valid].astype(int), py[valid].astype(int), z[valid]
+    img[py,px,0] = (np.clip(1.5-np.abs(z*4-3),0,1)*255).astype(np.uint8)
+    img[py,px,1] = (np.clip(1.5-np.abs(z*4-2),0,1)*255).astype(np.uint8)
+    img[py,px,2] = (np.clip(1.5-np.abs(z*4-1),0,1)*255).astype(np.uint8)
+    return img
+
+
+WEATHERS = [
+    ("Clear",  carla.WeatherParameters.ClearNoon),
+    ("Sunset", carla.WeatherParameters(cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("Rain",   carla.WeatherParameters.SoftRainNoon),
+    ("Night",  carla.WeatherParameters(cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+]
+
+
+def main():
+    actors = []
+    try:
+        print("\n  Connecting...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(10.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+
+        # Cleanup
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for v in world.get_actors().filter("vehicle.*"):
+            try: v.destroy()
+            except: pass
+
+        # Spawn vehicle with autopilot
+        vbp = bp_lib.find("vehicle.tesla.model3")
+        vehicle = None
+        for sp in world.get_map().get_spawn_points():
+            try: vehicle = world.spawn_actor(vbp, sp); break
+            except: continue
+        if not vehicle: raise RuntimeError("No spawn")
+        actors.append(vehicle)
+
+        tm = client.get_trafficmanager(8000)
+        tm.set_global_distance_to_leading_vehicle(2.5)
+        tm.global_percentage_speed_difference(-100.0)
+        tm.set_hybrid_physics_mode(True)
+        tm.set_hybrid_physics_radius(50.0)
+        vehicle.set_autopilot(True, 8000)
+        tm.auto_lane_change(vehicle, False)
+        tm.ignore_lights_percentage(vehicle, 100)
+        tm.distance_to_leading_vehicle(vehicle, 5.0)
+
+        images = {}
+        cam_tf = carla.Transform(carla.Location(x=1.5, z=2.0))
+
+        def make_cam(name, sensor_type, cb):
+            bp = bp_lib.find(sensor_type)
+            bp.set_attribute("image_size_x", str(PW))
+            bp.set_attribute("image_size_y", str(PH))
+            bp.set_attribute("fov", "100")
+            s = world.spawn_actor(bp, cam_tf, attach_to=vehicle)
+            s.listen(cb)
+            actors.append(s)
+
+        make_cam("rgb", "sensor.camera.rgb",
+                 lambda i: images.__setitem__("rgb",
+                     np.frombuffer(i.raw_data, np.uint8).reshape((i.height,i.width,4))[:,:,:3][:,:,::-1]))
+        make_cam("depth", "sensor.camera.depth",
+                 lambda i: images.__setitem__("depth", depth_to_rgb(i)))
+        make_cam("semantic", "sensor.camera.semantic_segmentation",
+                 lambda i: images.__setitem__("semantic", semantic_to_rgb(i)))
+        make_cam("instance", "sensor.camera.instance_segmentation",
+                 lambda i: images.__setitem__("instance", instance_to_rgb(i)))
+
+        # DVS
+        dvs_bp = bp_lib.find("sensor.camera.dvs")
+        dvs_bp.set_attribute("image_size_x", str(PW))
+        dvs_bp.set_attribute("image_size_y", str(PH))
+        dvs_bp.set_attribute("fov", "100")
+        dvs = world.spawn_actor(dvs_bp, cam_tf, attach_to=vehicle)
+        dvs.listen(lambda e: images.__setitem__("dvs", dvs_to_rgb(e, PW, PH)))
+        actors.append(dvs)
+
+        # LiDAR
+        lbp = bp_lib.find("sensor.lidar.ray_cast")
+        lbp.set_attribute("range", str(LIDAR_RANGE))
+        lbp.set_attribute("channels", "32")
+        lbp.set_attribute("points_per_second", "200000")
+        lbp.set_attribute("rotation_frequency", "20")
+        lbp.set_attribute("upper_fov", "15")
+        lbp.set_attribute("lower_fov", "-25")
+        lidar = world.spawn_actor(lbp, carla.Transform(carla.Location(z=2.5)), attach_to=vehicle)
+        lidar.listen(lambda d: images.__setitem__("lidar_raw", d))
+        actors.append(lidar)
+
+        print(f"  6 sensors attached. Autopilot cruising.\n")
+
+        pygame.init()
+        display = pygame.display.set_mode((DISPLAY_W, DISPLAY_H))
+        pygame.display.set_caption("CarlaAir Sensor Gallery | N=Weather  ESC=Quit")
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 14, bold=True)
+
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+        running = True
+
+        while running:
+            clock.tick(30)
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT: running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE: running = False
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+
+            lidar_img = lidar_bev(images.get("lidar_raw"), PW, PH, LIDAR_RANGE)
+
+            display.fill((15, 15, 20))
+            panels = [
+                ("RGB Camera",       images.get("rgb")),
+                ("Depth Map",        images.get("depth")),
+                ("Semantic Seg",     images.get("semantic")),
+                ("Instance Seg",     images.get("instance")),
+                ("LiDAR BEV",        lidar_img),
+                ("DVS Events",       images.get("dvs")),
+            ]
+            positions = [
+                (0, 0),    (PW, 0),    (PW*2, 0),
+                (0, PH),   (PW, PH),   (PW*2, PH),
+            ]
+
+            for (label, img), (px, py) in zip(panels, positions):
+                if img is not None:
+                    try:
+                        surf = pygame.surfarray.make_surface(img.swapaxes(0,1))
+                        if surf.get_width() != PW or surf.get_height() != PH:
+                            surf = pygame.transform.scale(surf, (PW, PH))
+                        display.blit(surf, (px, py))
+                    except: pass
+                lbl = font.render(label, True, (255,255,255))
+                bg = pygame.Surface((lbl.get_width()+10, lbl.get_height()+4))
+                bg.set_alpha(160); bg.fill((0,0,0))
+                display.blit(bg, (px+3, py+3))
+                display.blit(lbl, (px+8, py+5))
+
+            vel = vehicle.get_velocity()
+            spd = 3.6*math.sqrt(vel.x**2+vel.y**2+vel.z**2)
+            hud = f"{WEATHERS[weather_idx][0]}  |  {spd:.0f} km/h  |  N=Weather  ESC=Quit"
+            hs = font.render(hud, True, (0,230,180))
+            hbg = pygame.Surface((DISPLAY_W,22)); hbg.set_alpha(180); hbg.fill((0,0,0))
+            display.blit(hbg, (0, DISPLAY_H-22))
+            display.blit(hs, (8, DISPLAY_H-20))
+
+            pygame.display.flip()
+
+    except KeyboardInterrupt: pass
+    except Exception as e:
+        print(f"  Error: {e}")
+        import traceback; traceback.print_exc()
+    finally:
+        for a in actors:
+            try:
+                if hasattr(a,'stop'): a.stop()
+            except: pass
+            try: a.destroy()
+            except: pass
+        try: pygame.quit()
+        except: pass
+        print("  Done.\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: switch_maps.py
+# 大小: 8.5 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+switch_maps_v2.py — 简洁可靠的 CarlaAir 地图切换工具
+=====================================================
+纯同步，无 asyncio/threading，不开额外窗口。
+
+用法:
+    # 列出所有可用地图
+    python3 examples/switch_maps_v2.py --list
+
+    # 切换到指定地图
+    python3 examples/switch_maps_v2.py Town01
+    python3 examples/switch_maps_v2.py Town03
+
+    # 遍历所有地图（每张停留 10 秒）
+    python3 examples/switch_maps_v2.py --all --stay 10
+
+    # 切换后移动 spectator 到鸟瞰位置
+    python3 examples/switch_maps_v2.py Town10HD --orbit
+"""
+
+import carla
+import argparse
+import math
+import sys
+import time
+
+
+def cleanup_world(world):
+    """切换前清理所有传感器和生成的车辆，避免残留导致卡死。"""
+    count = 0
+    for a in world.get_actors().filter("sensor.*"):
+        try:
+            a.stop()
+            a.destroy()
+            count += 1
+        except:
+            pass
+    for a in world.get_actors().filter("vehicle.*"):
+        try:
+            a.destroy()
+            count += 1
+        except:
+            pass
+    for a in world.get_actors().filter("walker.*"):
+        try:
+            a.destroy()
+            count += 1
+        except:
+            pass
+    if count:
+        print(f"  Cleaned up {count} actors", flush=True)
+
+
+def ensure_async_mode(world):
+    """确保世界在异步模式（同步模式下 load_world 会卡死）。"""
+    settings = world.get_settings()
+    if settings.synchronous_mode:
+        settings.synchronous_mode = False
+        settings.fixed_delta_seconds = None
+        world.apply_settings(settings)
+        print("  Reset to async mode", flush=True)
+        time.sleep(0.5)
+
+
+def wait_world_ready(client, timeout=120.0):
+    """等待新地图加载完毕，能拿到 spawn_points 说明就绪。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            world = client.get_world()
+            sps = world.get_map().get_spawn_points()
+            if sps:
+                return world, sps
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise TimeoutError("World not ready after load")
+
+
+def switch_map(client, map_name, timeout=300.0):
+    """
+    安全地切换地图：
+    1. 清理当前世界的 actors
+    2. 确保异步模式
+    3. 用足够大的 timeout 调用 load_world
+    4. 等待新世界就绪
+    """
+    # 准备
+    try:
+        world = client.get_world()
+        current = world.get_map().name.split("/")[-1]
+        if current == map_name:
+            print(f"  Already on {map_name}, reloading...", flush=True)
+        cleanup_world(world)
+        ensure_async_mode(world)
+    except Exception as e:
+        print(f"  Warning during prep: {e}", flush=True)
+
+    # 设置超长 timeout（Shipping 包 load_world 很慢）
+    old_timeout = timeout
+    client.set_timeout(timeout)
+
+    # 切换
+    print(f"  Loading {map_name} (this may take a few minutes)...", flush=True)
+    t0 = time.time()
+
+    try:
+        client.load_world(map_name)
+    except RuntimeError as e:
+        # CARLA 有时在 load_world 成功后仍抛超时异常，检查是否实际已切换
+        print(f"  load_world raised: {e}", flush=True)
+        print("  Checking if map loaded anyway...", flush=True)
+        time.sleep(3.0)
+
+    # 等就绪
+    try:
+        world, spawn_points = wait_world_ready(client, timeout=60.0)
+    except TimeoutError:
+        print("  ERROR: World not ready after loading!", flush=True)
+        return None
+
+    loaded = world.get_map().name.split("/")[-1]
+    elapsed = time.time() - t0
+    print(f"  Loaded {loaded} in {elapsed:.1f}s ({len(spawn_points)} spawn points)", flush=True)
+
+    # 让新地图稳定几秒（AirSim 插件需要时间重新初始化）
+    time.sleep(2.0)
+
+    # 恢复正常 timeout
+    client.set_timeout(10.0)
+    return world
+
+
+def orbit_spectator(world, center, duration=8.0):
+    """在 spawn point 周围旋转 spectator 摄像机。"""
+    spectator = world.get_spectator()
+    t0 = time.time()
+    angle = 0.0
+    radius = 60.0
+    height = 40.0
+
+    while time.time() - t0 < duration:
+        angle += 0.5
+        rad = math.radians(angle)
+        cx = center.x + radius * math.cos(rad)
+        cy = center.y + radius * math.sin(rad)
+        cz = center.z + height
+
+        look_yaw = math.degrees(math.atan2(center.y - cy, center.x - cx))
+        tf = carla.Transform(
+            carla.Location(x=cx, y=cy, z=cz),
+            carla.Rotation(pitch=-30.0, yaw=look_yaw),
+        )
+        spectator.set_transform(tf)
+        time.sleep(1.0 / 30.0)
+
+
+def get_available_maps(client):
+    """获取可用地图列表（过滤掉 _Opt 变体和 Flatland 等）。"""
+    all_maps = client.get_available_maps()
+    names = sorted(set(m.split("/")[-1] for m in all_maps))
+    return [m for m in names if m.startswith("Town") and "_Opt" not in m]
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Switch CarlaAir maps reliably. No extra windows.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python3 switch_maps_v2.py --list           # list available maps
+  python3 switch_maps_v2.py Town01           # switch to Town01
+  python3 switch_maps_v2.py Town03 --orbit   # switch + orbit camera
+  python3 switch_maps_v2.py --all --stay 15  # tour all maps
+""",
+    )
+    ap.add_argument("map", nargs="?", default=None, help="Target map name (e.g. Town01, Town10HD)")
+    ap.add_argument("--list", action="store_true", help="List available maps and exit")
+    ap.add_argument("--all", action="store_true", help="Tour all available maps")
+    ap.add_argument("--orbit", action="store_true", help="Orbit spectator after switching")
+    ap.add_argument("--stay", type=float, default=8.0, help="Seconds to orbit per map (default: 8)")
+    ap.add_argument("--host", default="localhost")
+    ap.add_argument("--port", type=int, default=2000)
+    args = ap.parse_args()
+
+    # Connect
+    print("Connecting to CarlaAir...", flush=True)
+    client = carla.Client(args.host, args.port)
+    client.set_timeout(10.0)
+
+    try:
+        world = client.get_world()
+        current = world.get_map().name.split("/")[-1]
+        print(f"  Current map: {current}", flush=True)
+    except Exception as e:
+        print(f"  ERROR: Cannot connect to CarlaAir: {e}", flush=True)
+        sys.exit(1)
+
+    maps = get_available_maps(client)
+
+    # --list
+    if args.list:
+        print(f"\nAvailable maps ({len(maps)}):", flush=True)
+        for m in maps:
+            marker = " <-- current" if m == current else ""
+            print(f"  {m}{marker}", flush=True)
+        return
+
+    # Determine targets
+    if args.all:
+        targets = maps
+    elif args.map:
+        # Fuzzy match: "town01" -> "Town01", "10hd" -> "Town10HD"
+        query = args.map.lower()
+        matched = [m for m in maps if query in m.lower()]
+        if not matched:
+            print(f"  ERROR: No map matching '{args.map}'", flush=True)
+            print(f"  Available: {', '.join(maps)}", flush=True)
+            sys.exit(1)
+        targets = matched[:1]
+    else:
+        # 不带参数：随机切到一张不同的地图
+        import random
+        others = [m for m in maps if m != current]
+        if not others:
+            print("  Only one map available, nothing to switch to.", flush=True)
+            return
+        pick = random.choice(others)
+        print(f"  No map specified, randomly picking: {pick}", flush=True)
+        targets = [pick]
+
+    # Switch
+    try:
+        for i, map_name in enumerate(targets):
+            print(f"\n[{i+1}/{len(targets)}] Switching to {map_name}...", flush=True)
+            world = switch_map(client, map_name)
+
+            if world is None:
+                print(f"  FAILED to load {map_name}, skipping.", flush=True)
+                continue
+
+            if args.orbit or args.all:
+                sps = world.get_map().get_spawn_points()
+                center = sps[len(sps) // 2].location if sps else carla.Location(0, 0, 30)
+                print(f"  Orbiting for {args.stay}s (watch in CarlaAir window)...", flush=True)
+                orbit_spectator(world, center, args.stay)
+
+        print("\nDone!", flush=True)
+
+    except KeyboardInterrupt:
+        print("\nInterrupted.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+################################################################################
+# 文件: walk_pedestrian.py
+# 大小: 6.7 KB | 修改时间: 2026-04-24 12:25:47
+################################################################################
+
+#!/usr/bin/env python3
+"""
+walk_pedestrian.py — Walk through CarlaAir as a pedestrian
+===========================================================
+First-person exploration on foot with 3rd-person camera.
+
+Controls:
+    W / S       Walk forward / backward
+    A / D       Strafe left / right
+    Mouse       Look around
+    Shift       Sprint (2.5x speed)
+    Space       Jump
+    N           Next weather
+    ESC         Quit
+
+Usage:
+    conda activate carlaAir
+    python3 examples/walk_pedestrian.py
+"""
+
+import carla
+import pygame
+import numpy as np
+import math
+
+W, H = 1280, 720
+WALK_SPEED = 2.0
+
+WEATHERS = [
+    ("Clear Day",    carla.WeatherParameters.ClearNoon),
+    ("Sunset",       carla.WeatherParameters(
+        cloudiness=30, precipitation=0, precipitation_deposits=0,
+        wind_intensity=30, sun_azimuth_angle=180, sun_altitude_angle=5,
+        fog_density=10, fog_distance=50, fog_falloff=2, wetness=0)),
+    ("Rain",         carla.WeatherParameters.SoftRainNoon),
+    ("Night",        carla.WeatherParameters(
+        cloudiness=10, precipitation=0, precipitation_deposits=0,
+        wind_intensity=5, sun_azimuth_angle=0, sun_altitude_angle=-90,
+        fog_density=2, fog_distance=0, fog_falloff=0, wetness=0)),
+]
+
+
+def main():
+    actors = []
+    try:
+        print("\n  Connecting to CarlaAir...")
+        client = carla.Client("localhost", 2000)
+        client.set_timeout(10.0)
+        world = client.get_world()
+        bp_lib = world.get_blueprint_library()
+
+        # Cleanup previous
+        for s in world.get_actors().filter("sensor.*"):
+            try: s.stop(); s.destroy()
+            except: pass
+        for w in world.get_actors().filter("walker.*"):
+            try: w.destroy()
+            except: pass
+
+        # Set sync mode for smooth control
+        original_settings = world.get_settings()
+        settings = world.get_settings()
+        settings.synchronous_mode = True
+        settings.fixed_delta_seconds = 0.05
+        world.apply_settings(settings)
+
+        # Spawn walker
+        walker_bp = bp_lib.filter("walker.pedestrian.*")[0]
+        if walker_bp.has_attribute("is_invincible"):
+            walker_bp.set_attribute("is_invincible", "true")
+
+        spawn_loc = world.get_random_location_from_navigation()
+        if spawn_loc is None:
+            spawn_loc = world.get_map().get_spawn_points()[0].location
+        walker = world.spawn_actor(walker_bp, carla.Transform(spawn_loc + carla.Location(z=1.0)))
+        actors.append(walker)
+        world.tick()
+        print(f"  Pedestrian spawned")
+
+        # Chase camera
+        cam_bp = bp_lib.find("sensor.camera.rgb")
+        cam_bp.set_attribute("image_size_x", str(W))
+        cam_bp.set_attribute("image_size_y", str(H))
+        cam_bp.set_attribute("fov", "100")
+        cam_tf = carla.Transform(carla.Location(x=-4.0, z=2.5), carla.Rotation(pitch=-15))
+        camera = world.spawn_actor(cam_bp, cam_tf, attach_to=walker)
+        actors.append(camera)
+
+        latest_image = [None]
+        def on_image(img):
+            arr = np.frombuffer(img.raw_data, dtype=np.uint8)
+            latest_image[0] = arr.reshape((img.height, img.width, 4))[:, :, :3][:, :, ::-1]
+        camera.listen(on_image)
+        world.tick()
+
+        # Pygame
+        pygame.init()
+        display = pygame.display.set_mode((W, H))
+        pygame.display.set_caption("CarlaAir — Walk | WASD=Move  Mouse=Look  ESC=Quit")
+        pygame.event.set_grab(True)
+        pygame.mouse.set_visible(False)
+        clock = pygame.time.Clock()
+        font = pygame.font.SysFont("monospace", 18, bold=True)
+
+        weather_idx = 0
+        world.set_weather(WEATHERS[0][1])
+        yaw = 0.0
+        pitch_cam = 0.0
+        running = True
+
+        print("  WASD=Move  Mouse=Look  Shift=Sprint  Space=Jump  N=Weather  ESC=Quit\n")
+
+        while running:
+            clock.tick(60)
+
+            for ev in pygame.event.get():
+                if ev.type == pygame.QUIT:
+                    running = False
+                elif ev.type == pygame.KEYDOWN:
+                    if ev.key == pygame.K_ESCAPE:
+                        running = False
+                    elif ev.key == pygame.K_n:
+                        weather_idx = (weather_idx + 1) % len(WEATHERS)
+                        world.set_weather(WEATHERS[weather_idx][1])
+
+            # Mouse look
+            dx, dy = pygame.mouse.get_rel()
+            yaw += dx * 0.15
+            pitch_cam = np.clip(pitch_cam - dy * 0.15, -60, 60)
+
+            tf = walker.get_transform()
+            tf.rotation.yaw = yaw
+            walker.set_transform(tf)
+
+            camera.set_transform(carla.Transform(
+                carla.Location(x=-4.0, z=2.5),
+                carla.Rotation(pitch=pitch_cam - 15, yaw=0, roll=0)
+            ))
+
+            # Movement
+            keys = pygame.key.get_pressed()
+            fwd = keys[pygame.K_w] - keys[pygame.K_s]
+            right = keys[pygame.K_d] - keys[pygame.K_a]
+            sprint = keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]
+            jump = keys[pygame.K_SPACE]
+
+            speed = WALK_SPEED * (2.5 if sprint else 1.0)
+            yaw_rad = math.radians(yaw)
+
+            ctrl = carla.WalkerControl()
+            if abs(fwd) > 0 or abs(right) > 0:
+                wx = fwd * math.cos(yaw_rad) - right * math.sin(yaw_rad)
+                wy = fwd * math.sin(yaw_rad) + right * math.cos(yaw_rad)
+                ctrl.direction = carla.Vector3D(x=wx, y=wy, z=0)
+                ctrl.speed = speed
+            ctrl.jump = bool(jump)
+            walker.apply_control(ctrl)
+            world.tick()
+
+            # Render
+            if latest_image[0] is not None:
+                surf = pygame.surfarray.make_surface(latest_image[0].swapaxes(0, 1))
+                display.blit(surf, (0, 0))
+
+            mode = "Sprint" if sprint else "Walk"
+            hud = f"{WEATHERS[weather_idx][0]}  |  {mode}  |  WASD=Move  Shift=Run  N=Weather  ESC=Quit"
+            hs = font.render(hud, True, (0, 230, 180))
+            hbg = pygame.Surface((W, 26)); hbg.set_alpha(180); hbg.fill((0, 0, 0))
+            display.blit(hbg, (0, H - 26))
+            display.blit(hs, (8, H - 24))
+
+            pygame.display.flip()
+
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for a in actors:
+            try:
+                if hasattr(a, 'stop'): a.stop()
+            except: pass
+            try: a.destroy()
+            except: pass
+        try:
+            world.apply_settings(original_settings)
+        except: pass
+        try:
+            pygame.event.set_grab(False)
+            pygame.mouse.set_visible(True)
+            pygame.quit()
+        except: pass
+        print("  Done.\n")
+
+
+if __name__ == "__main__":
+    main()
+
+
